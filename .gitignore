@@ -1,0 +1,11 @@
+/target/
+
+# Local test inputs/outputs
+test.zip
+*.maf
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

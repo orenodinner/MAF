@@ -1,0 +1,84 @@
+# mafpack-rs
+
+漫画ZIP/CBZまたは画像フォルダを、MAF v0.1 Resized Page Modeへ変換するRust製CLIです。
+ページ単位の画像処理とAVIFエンコードをRayonで並列処理します。
+
+## 形式
+
+- 1ページ = `thumbnail` AVIF + `preview` AVIF + `full` AVIF
+- タイル化なし
+- 小さい画像は拡大しない
+- 上限を超えた画像だけアスペクト比を維持して縮小
+- ファイル配置は `Header -> Index -> image chunks -> Backup Index`
+- Index内の各chunkに `offset` / `size` / `sha256` を記録
+
+## ビルド
+
+Rust 1.88以降でビルドします。
+
+```powershell
+cargo build --release
+```
+
+## 使い方
+
+GUIを起動:
+
+```powershell
+.\target\release\mafpack.exe
+```
+
+または:
+
+```powershell
+.\target\release\mafpack.exe gui
+```
+
+GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` と画像入りフォルダをMAFへ変換します。成功した変換元だけを削除するチェック、一時中断/再開ボタンもあります。
+エンコード速度は `10` が最速、`1` が高圧縮です。既定は全体変換向けに `10` です。
+
+```powershell
+.\target\release\mafpack.exe .\book.zip .\book.maf --preset manga_standard_resized --max-width 1440 --max-height 4096 --no-tiling
+```
+
+サブコマンド形式も使えます。
+
+```powershell
+.\target\release\mafpack.exe pack .\pages .\book.maf --preset manga_line_art_resized
+```
+
+MAFの検査:
+
+```powershell
+.\target\release\mafpack.exe inspect .\book.maf
+```
+
+JSONとして確認:
+
+```powershell
+.\target\release\mafpack.exe inspect .\book.maf --json
+```
+
+## プリセット
+
+- `manga_standard_resized`: full 1440x4096, yuv420, quality 38
+- `manga_line_art_resized`: full 1440x4096, yuv444, quality 32
+- `webtoon_resized`: full 1440x8192, yuv420, quality 36
+
+## 主なオプション
+
+- `--max-width <px>`: full画像の最大幅
+- `--max-height <px>`: full画像の最大高さ
+- `--resize-policy none|fit_width|fit_height|fit_max`
+- `--resize-filter lanczos3|bicubic`
+- `--sharpen none|light|medium`
+- `--no-tiling`: 互換用。MAF v0.1 resized-page modeでは常にタイル化しません。
+- `--no-validate`: 書き出し後のチェックサム検証を省略
+- `--threads <n>`: 並列処理に使うスレッド数。省略時はRayon既定値
+- `--encode-speed <1-10>`: AVIFエンコード速度。`10`が最速、`1`が高圧縮。既定値は`10`
+
+## テスト
+
+```powershell
+cargo test
+```
