@@ -5,12 +5,14 @@
 
 ## 形式
 
-- 1ページ = `thumbnail` AVIF + `preview` AVIF + `full` AVIF
+- 1ページ = `thumbnail` + `preview` + `full`
+- 出力コーデックは `avif` / `webp` / `jpeg` / `png`
 - タイル化なし
 - 小さい画像は拡大しない
 - 上限を超えた画像だけアスペクト比を維持して縮小
 - ファイル配置は `Header -> Index -> image chunks -> Backup Index`
-- Index内の各chunkに `offset` / `size` / `sha256` を記録
+- Index内の各chunkに `codec` / `offset` / `size` / `width` / `height` を記録
+- チェックサムは持たない
 
 ## ビルド
 
@@ -34,7 +36,7 @@ GUIを起動:
 .\target\release\mafpack.exe gui
 ```
 
-GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` と画像入りフォルダをMAFへ変換します。成功した変換元だけを削除するチェック、一時中断/再開ボタンもあります。
+GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` と画像入りフォルダをMAFへ変換します。成功した変換元だけを削除するチェック、一時中断/再開ボタン、コーデック選択、メタデータ入力もあります。
 エンコード速度は `10` が最速、`1` が高圧縮です。既定は全体変換向けに `10` です。
 
 ```powershell
@@ -76,6 +78,11 @@ JSONとして確認:
 - `--no-validate`: 書き出し後のチェックサム検証を省略
 - `--threads <n>`: 並列処理に使うスレッド数。省略時はRayon既定値
 - `--encode-speed <1-10>`: AVIFエンコード速度。`10`が最速、`1`が高圧縮。既定値は`10`
+- `--codec avif|webp|jpeg|png`: 出力チャンクの画像コーデック。既定値は`avif`
+- `--title <text>`: メタデータのタイトル
+- `--author <text>`: メタデータの作者
+- `--language <tag>`: メタデータの言語。例: `ja`
+- `--reading-direction rtl|ltr|vertical`: 読み方向。既定値は`rtl`
 
 ## テスト
 

@@ -11,13 +11,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use eframe::egui;
 use exif::{In, Reader as ExifReader, Tag};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::codecs::webp::WebPEncoder;
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageReader, RgbImage};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageReader, RgbImage};
 use ravif::{Encoder, Img, RGBA8};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -64,6 +66,16 @@ struct Cli {
     threads: Option<usize>,
     #[arg(long, default_value_t = DEFAULT_AVIF_SPEED, value_parser = clap::value_parser!(u8).range(1..=10))]
     encode_speed: u8,
+    #[arg(long, value_enum, default_value_t = OutputCodec::Avif)]
+    codec: OutputCodec,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    author: Option<String>,
+    #[arg(long)]
+    language: Option<String>,
+    #[arg(long, value_enum, default_value_t = ReadingDirection::Rtl)]
+    reading_direction: ReadingDirection,
 }
 
 #[derive(Subcommand)]
@@ -101,6 +113,16 @@ struct PackArgs {
     threads: Option<usize>,
     #[arg(long, default_value_t = DEFAULT_AVIF_SPEED, value_parser = clap::value_parser!(u8).range(1..=10))]
     encode_speed: u8,
+    #[arg(long, value_enum, default_value_t = OutputCodec::Avif)]
+    codec: OutputCodec,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    author: Option<String>,
+    #[arg(long)]
+    language: Option<String>,
+    #[arg(long, value_enum, default_value_t = ReadingDirection::Rtl)]
+    reading_direction: ReadingDirection,
 }
 
 #[derive(Parser)]
@@ -149,6 +171,23 @@ enum Sharpen {
     Medium,
 }
 
+#[derive(Copy, Clone, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum OutputCodec {
+    Avif,
+    Webp,
+    Jpeg,
+    Png,
+}
+
+#[derive(Copy, Clone, Serialize, Deserialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ReadingDirection {
+    Rtl,
+    Ltr,
+    Vertical,
+}
+
 #[derive(Clone)]
 struct Preset {
     name: &'static str,
@@ -176,6 +215,11 @@ struct EffectivePackArgs {
     quiet: bool,
     threads: Option<usize>,
     encode_speed: u8,
+    codec: OutputCodec,
+    title: Option<String>,
+    author: Option<String>,
+    language: Option<String>,
+    reading_direction: ReadingDirection,
 }
 
 #[derive(Clone)]
@@ -210,7 +254,6 @@ struct Header {
     backup_index_offset: u64,
     backup_index_size: u64,
     page_count: usize,
-    checksum: String,
 }
 
 fn main() -> Result<()> {
@@ -243,6 +286,11 @@ fn main() -> Result<()> {
                 quiet: cli.quiet,
                 threads: cli.threads,
                 encode_speed: cli.encode_speed,
+                codec: cli.codec,
+                title: cli.title,
+                author: cli.author,
+                language: cli.language,
+                reading_direction: cli.reading_direction,
             };
             pack(args)?;
         }
@@ -263,6 +311,11 @@ struct BatchOptions {
     delete_sources: bool,
     overwrite: bool,
     encode_speed: u8,
+    codec: OutputCodec,
+    title: Option<String>,
+    author: Option<String>,
+    language: Option<String>,
+    reading_direction: ReadingDirection,
 }
 
 #[derive(Clone)]
@@ -314,6 +367,11 @@ struct GuiApp {
     delete_sources: bool,
     overwrite: bool,
     encode_speed: u8,
+    codec: OutputCodec,
+    title: String,
+    author: String,
+    language: String,
+    reading_direction: ReadingDirection,
     running: bool,
     paused: Arc<AtomicBool>,
     receiver: Option<mpsc::Receiver<WorkerMessage>>,
@@ -338,6 +396,11 @@ impl Default for GuiApp {
             delete_sources: false,
             overwrite: false,
             encode_speed: DEFAULT_AVIF_SPEED,
+            codec: OutputCodec::Avif,
+            title: String::new(),
+            author: String::new(),
+            language: String::new(),
+            reading_direction: ReadingDirection::Rtl,
             running: false,
             paused: Arc::new(AtomicBool::new(false)),
             receiver: None,
@@ -487,6 +550,47 @@ impl eframe::App for GuiApp {
                     egui::Slider::new(&mut self.encode_speed, 1..=10).text("1=高圧縮 / 10=高速"),
                 );
             });
+            ui.horizontal(|ui| {
+                ui.label("コーデック");
+                egui::ComboBox::from_id_salt("codec")
+                    .selected_text(codec_label(self.codec))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.codec, OutputCodec::Avif, "AVIF");
+                        ui.selectable_value(&mut self.codec, OutputCodec::Webp, "WebP");
+                        ui.selectable_value(&mut self.codec, OutputCodec::Jpeg, "JPEG");
+                        ui.selectable_value(&mut self.codec, OutputCodec::Png, "PNG");
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("タイトル");
+                ui.text_edit_singleline(&mut self.title);
+                ui.label("作者");
+                ui.text_edit_singleline(&mut self.author);
+            });
+            ui.horizontal(|ui| {
+                ui.label("言語");
+                ui.text_edit_singleline(&mut self.language);
+                ui.label("読み方向");
+                egui::ComboBox::from_id_salt("reading_direction")
+                    .selected_text(reading_direction_label(self.reading_direction))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.reading_direction,
+                            ReadingDirection::Rtl,
+                            "右綴じ",
+                        );
+                        ui.selectable_value(
+                            &mut self.reading_direction,
+                            ReadingDirection::Ltr,
+                            "左綴じ",
+                        );
+                        ui.selectable_value(
+                            &mut self.reading_direction,
+                            ReadingDirection::Vertical,
+                            "縦スクロール",
+                        );
+                    });
+            });
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -560,6 +664,11 @@ impl GuiApp {
             delete_sources: self.delete_sources,
             overwrite: self.overwrite,
             encode_speed: self.encode_speed,
+            codec: self.codec,
+            title: non_empty_string(&self.title),
+            author: non_empty_string(&self.author),
+            language: non_empty_string(&self.language),
+            reading_direction: self.reading_direction,
         };
         let (sender, receiver) = mpsc::channel();
         let paused = Arc::clone(&self.paused);
@@ -764,6 +873,11 @@ fn convert_batch_source(options: &BatchOptions, source: &BatchSource) -> Result<
         quiet: true,
         threads: None,
         encode_speed: options.encode_speed,
+        codec: options.codec,
+        title: options.title.clone(),
+        author: options.author.clone(),
+        language: options.language.clone(),
+        reading_direction: options.reading_direction,
     })
 }
 
@@ -808,6 +922,32 @@ fn sharpen_label(value: Sharpen) -> &'static str {
     }
 }
 
+fn codec_label(value: OutputCodec) -> &'static str {
+    match value {
+        OutputCodec::Avif => "AVIF",
+        OutputCodec::Webp => "WebP",
+        OutputCodec::Jpeg => "JPEG",
+        OutputCodec::Png => "PNG",
+    }
+}
+
+fn reading_direction_label(value: ReadingDirection) -> &'static str {
+    match value {
+        ReadingDirection::Rtl => "右綴じ",
+        ReadingDirection::Ltr => "左綴じ",
+        ReadingDirection::Vertical => "縦スクロール",
+    }
+}
+
+fn non_empty_string(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn to_effective_from_pack(args: PackArgs) -> Result<EffectivePackArgs> {
     let preset_data = preset(args.preset);
     Ok(EffectivePackArgs {
@@ -823,6 +963,11 @@ fn to_effective_from_pack(args: PackArgs) -> Result<EffectivePackArgs> {
         quiet: args.quiet,
         threads: args.threads,
         encode_speed: args.encode_speed,
+        codec: args.codec,
+        title: args.title,
+        author: args.author,
+        language: args.language,
+        reading_direction: args.reading_direction,
     })
 }
 
@@ -1026,9 +1171,10 @@ fn encode_page(
     let variants = vec![
         EncodedVariant {
             role: "thumbnail",
-            data: encode_avif(
+            data: encode_image(
                 &thumbnail_image,
                 preset_data.thumbnail_quality,
+                args.codec,
                 args.encode_speed,
             )?,
             width: thumbnail_image.width(),
@@ -1038,9 +1184,10 @@ fn encode_page(
         },
         EncodedVariant {
             role: "preview",
-            data: encode_avif(
+            data: encode_image(
                 &preview_image,
                 preset_data.preview_quality,
+                args.codec,
                 args.encode_speed,
             )?,
             width: preview_image.width(),
@@ -1050,11 +1197,20 @@ fn encode_page(
         },
         EncodedVariant {
             role: "full",
-            data: encode_avif(&image, preset_data.full_quality, args.encode_speed)?,
+            data: encode_image(
+                &image,
+                preset_data.full_quality,
+                args.codec,
+                args.encode_speed,
+            )?,
             width: image.width(),
             height: image.height(),
             quality: preset_data.full_quality,
-            chroma: Some(preset_data.full_chroma),
+            chroma: if args.codec == OutputCodec::Avif {
+                Some(preset_data.full_chroma)
+            } else {
+                None
+            },
         },
     ];
 
@@ -1083,15 +1239,14 @@ fn encode_page(
 
     for variant in &variants {
         let mut entry = json!({
-            "codec": "avif",
+            "codec": codec_name(args.codec),
             "offset": 0_u64,
             "size": variant.data.len(),
             "width": variant.width,
             "height": variant.height,
             "quality": variant.quality.round() as u32,
-            "checksum": format!("sha256:{}", sha256_hex(&variant.data)),
         });
-        if variant.role == "full" {
+        if variant.role == "full" && args.codec == OutputCodec::Avif {
             entry["bit_depth"] = json!(8);
             entry["chroma"] = json!(variant.chroma.unwrap_or(preset_data.full_chroma));
         }
@@ -1186,6 +1341,15 @@ fn apply_sharpen(image: RgbImage, sharpen: Sharpen) -> RgbImage {
     }
 }
 
+fn encode_image(image: &RgbImage, quality: f32, codec: OutputCodec, speed: u8) -> Result<Vec<u8>> {
+    match codec {
+        OutputCodec::Avif => encode_avif(image, quality, speed),
+        OutputCodec::Webp => encode_webp(image),
+        OutputCodec::Jpeg => encode_jpeg(image, quality),
+        OutputCodec::Png => encode_png(image),
+    }
+}
+
 fn encode_avif(image: &RgbImage, quality: f32, speed: u8) -> Result<Vec<u8>> {
     let rgba: Vec<RGBA8> = image
         .pixels()
@@ -1204,6 +1368,48 @@ fn encode_avif(image: &RgbImage, quality: f32, speed: u8) -> Result<Vec<u8>> {
     Ok(encoded.avif_file)
 }
 
+fn encode_webp(image: &RgbImage) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    WebPEncoder::new_lossless(&mut data).write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(data)
+}
+
+fn encode_jpeg(image: &RgbImage, quality: f32) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    JpegEncoder::new_with_quality(&mut data, quality.round().clamp(1.0, 100.0) as u8).write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(data)
+}
+
+fn encode_png(image: &RgbImage) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    PngEncoder::new(&mut data).write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgb8,
+    )?;
+    Ok(data)
+}
+
+fn codec_name(codec: OutputCodec) -> &'static str {
+    match codec {
+        OutputCodec::Avif => "avif",
+        OutputCodec::Webp => "webp",
+        OutputCodec::Jpeg => "jpeg",
+        OutputCodec::Png => "png",
+    }
+}
+
 fn build_index(
     args: &EffectivePackArgs,
     preset_data: &Preset,
@@ -1217,6 +1423,7 @@ fn build_index(
         "tiling": false,
         "created_by": "mafpack-rs",
         "source": input.to_string_lossy(),
+        "metadata": build_metadata(args, input),
         "page_count": pages.len(),
         "preset": {
             "name": preset_data.name,
@@ -1229,16 +1436,18 @@ fn build_index(
                 "sharpen": args.sharpen,
             },
             "full": {
-                "codec": "avif",
+                "codec": codec_name(args.codec),
                 "quality": preset_data.full_quality.round() as u32,
-                "bit_depth": 8,
-                "chroma": preset_data.full_chroma,
+                "bit_depth": if args.codec == OutputCodec::Avif { json!(8) } else { Value::Null },
+                "chroma": if args.codec == OutputCodec::Avif { json!(preset_data.full_chroma) } else { Value::Null },
             },
             "preview": {
+                "codec": codec_name(args.codec),
                 "width": preset_data.preview_width,
                 "quality": preset_data.preview_quality.round() as u32,
             },
             "thumbnail": {
+                "codec": codec_name(args.codec),
                 "width": preset_data.thumbnail_width,
                 "quality": preset_data.thumbnail_quality.round() as u32,
             }
@@ -1250,6 +1459,23 @@ fn build_index(
             "max_memory_mb": 256,
         },
         "pages": pages,
+    })
+}
+
+fn build_metadata(args: &EffectivePackArgs, input: &Path) -> Value {
+    let fallback_title = input
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("Untitled");
+    json!({
+        "title": args.title.as_deref().unwrap_or(fallback_title),
+        "author": args.author,
+        "language": args.language,
+        "reading_direction": args.reading_direction,
+        "generator": {
+            "name": "mafpack-rs",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
     })
 }
 
@@ -1282,7 +1508,6 @@ fn assign_offsets_and_indexes(
         let next_data_offset = HEADER_SIZE as u64 + index_data.len() as u64;
         let next_backup_index_offset = next_data_offset + data_size;
         if next_data_offset == data_offset && next_backup_index_offset == backup_index_offset {
-            let checksum = format!("sha256:{}", sha256_hex(&index_data));
             let header = Header {
                 format: "MAF".to_string(),
                 version: "0.1".to_string(),
@@ -1293,7 +1518,6 @@ fn assign_offsets_and_indexes(
                 backup_index_offset,
                 backup_index_size: index_data.len() as u64,
                 page_count: pages.len(),
-                checksum,
             };
             return Ok((header, index_data.clone(), index_data));
         }
@@ -1362,9 +1586,6 @@ fn validate_maf(path: &Path) -> Result<()> {
     file.seek(SeekFrom::Start(header.index_offset))?;
     let mut index_data = vec![0_u8; header.index_size as usize];
     file.read_exact(&mut index_data)?;
-    if format!("sha256:{}", sha256_hex(&index_data)) != header.checksum {
-        bail!("Index checksum mismatch.");
-    }
     let index: Value = serde_json::from_slice(&index_data)?;
     let pages = index["pages"]
         .as_array()
@@ -1378,16 +1599,16 @@ fn validate_maf(path: &Path) -> Result<()> {
             let size = chunk["size"]
                 .as_u64()
                 .ok_or_else(|| anyhow!("missing size"))? as usize;
-            let expected = chunk["checksum"]
-                .as_str()
-                .ok_or_else(|| anyhow!("missing checksum"))?;
+            let file_size = file.metadata()?.len();
+            if offset
+                .checked_add(size as u64)
+                .is_none_or(|end| end > file_size)
+            {
+                bail!("Chunk range is outside file: {} {}", page["id"], role);
+            }
             file.seek(SeekFrom::Start(offset))?;
             let mut data = vec![0_u8; size];
             file.read_exact(&mut data)?;
-            let actual = format!("sha256:{}", sha256_hex(&data));
-            if actual != expected {
-                bail!("Chunk checksum mismatch: {} {}", page["id"], role);
-            }
         }
     }
     file.seek(SeekFrom::Start(header.backup_index_offset))?;
@@ -1435,11 +1656,6 @@ fn inspect(args: InspectArgs) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    format!("{:x}", digest)
 }
 
 #[cfg(test)]
@@ -1503,6 +1719,11 @@ mod tests {
             quiet: true,
             threads: None,
             encode_speed: DEFAULT_AVIF_SPEED,
+            codec: OutputCodec::Avif,
+            title: Some("Test Book".to_string()),
+            author: None,
+            language: Some("ja".to_string()),
+            reading_direction: ReadingDirection::Rtl,
         };
         pack(args)?;
         validate_maf(&maf_path)?;
@@ -1514,6 +1735,9 @@ mod tests {
         let index: Value = serde_json::from_slice(&index_data)?;
 
         assert_eq!(index["page_count"], 2);
+        assert_eq!(index["metadata"]["title"], "Test Book");
+        assert_eq!(index["metadata"]["language"], "ja");
+        assert_eq!(index["metadata"]["reading_direction"], "rtl");
         assert_eq!(index["pages"][0]["source_name"], "page1.png");
         assert_eq!(index["pages"][0]["full"]["width"], 160);
         assert_eq!(index["pages"][1]["full"]["width"], 80);
