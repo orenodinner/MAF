@@ -21,6 +21,7 @@ use ravif::{Encoder, Img, RGBA8};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 use zip::ZipArchive;
@@ -32,6 +33,8 @@ const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", 
 const MAX_INDEX_SIZE: u64 = 64 * 1024 * 1024;
 const MAX_MAF_PAGE_CHUNK_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_MAF_UPGRADE_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const DEFAULT_COMIC_READING_ROOT: &str = r"A:\comic_readingNum";
+const READING_ROUTE_BRIDGE: &str = include_str!("../scripts/infer_maf_reading_routes.py");
 
 #[derive(Parser)]
 #[command(name = "mafpack")]
@@ -80,6 +83,12 @@ struct Cli {
     language: Option<String>,
     #[arg(long, value_enum, default_value_t = ReadingDirection::Rtl)]
     reading_direction: ReadingDirection,
+    #[arg(long, action = ArgAction::SetTrue)]
+    infer_reading_route: bool,
+    #[arg(long, default_value = DEFAULT_COMIC_READING_ROOT)]
+    comic_reading_root: PathBuf,
+    #[arg(long, default_value = "python")]
+    python: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -128,6 +137,12 @@ struct PackArgs {
     language: Option<String>,
     #[arg(long, value_enum, default_value_t = ReadingDirection::Rtl)]
     reading_direction: ReadingDirection,
+    #[arg(long, action = ArgAction::SetTrue)]
+    infer_reading_route: bool,
+    #[arg(long, default_value = DEFAULT_COMIC_READING_ROOT)]
+    comic_reading_root: PathBuf,
+    #[arg(long, default_value = "python")]
+    python: PathBuf,
 }
 
 #[derive(Parser, Clone)]
@@ -164,6 +179,12 @@ struct UpgradeArgs {
     language: Option<String>,
     #[arg(long, value_enum, default_value_t = ReadingDirection::Rtl)]
     reading_direction: ReadingDirection,
+    #[arg(long, action = ArgAction::SetTrue)]
+    infer_reading_route: bool,
+    #[arg(long, default_value = DEFAULT_COMIC_READING_ROOT)]
+    comic_reading_root: PathBuf,
+    #[arg(long, default_value = "python")]
+    python: PathBuf,
 }
 
 #[derive(Parser)]
@@ -176,6 +197,7 @@ struct InspectArgs {
 }
 
 #[derive(Copy, Clone, ValueEnum, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 enum PresetName {
     #[value(alias = "manga_standard_resized")]
     MangaStandardResized,
@@ -257,8 +279,17 @@ struct EffectivePackArgs {
     author: Option<String>,
     language: Option<String>,
     reading_direction: ReadingDirection,
+    reading_route: ReadingRouteOptions,
+    reading_route_metadata: Option<Value>,
     source_metadata: Option<Value>,
     progress_log: Option<mpsc::Sender<WorkerMessage>>,
+}
+
+#[derive(Clone)]
+struct ReadingRouteOptions {
+    enabled: bool,
+    engine_root: PathBuf,
+    python: PathBuf,
 }
 
 #[derive(Clone)]
@@ -332,6 +363,12 @@ fn main() -> Result<()> {
                 author: cli.author,
                 language: cli.language,
                 reading_direction: cli.reading_direction,
+                reading_route: ReadingRouteOptions {
+                    enabled: cli.infer_reading_route,
+                    engine_root: cli.comic_reading_root,
+                    python: cli.python,
+                },
+                reading_route_metadata: None,
                 source_metadata: None,
                 progress_log: None,
             };
@@ -359,6 +396,7 @@ struct BatchOptions {
     author: Option<String>,
     language: Option<String>,
     reading_direction: ReadingDirection,
+    reading_route: ReadingRouteOptions,
 }
 
 #[derive(Clone)]
@@ -417,6 +455,9 @@ struct GuiApp {
     author: String,
     language: String,
     reading_direction: ReadingDirection,
+    infer_reading_route: bool,
+    comic_reading_root: String,
+    python: String,
     running: bool,
     paused: Arc<AtomicBool>,
     receiver: Option<mpsc::Receiver<WorkerMessage>>,
@@ -446,6 +487,9 @@ impl Default for GuiApp {
             author: String::new(),
             language: String::new(),
             reading_direction: ReadingDirection::Rtl,
+            infer_reading_route: false,
+            comic_reading_root: DEFAULT_COMIC_READING_ROOT.to_string(),
+            python: "python".to_string(),
             running: false,
             paused: Arc::new(AtomicBool::new(false)),
             receiver: None,
@@ -458,7 +502,7 @@ impl Default for GuiApp {
 
 fn open_gui() -> Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 620.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([820.0, 720.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -662,6 +706,28 @@ impl eframe::App for GuiApp {
                 ui.checkbox(&mut self.delete_sources, "成功した変換元を削除する");
             });
             ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.infer_reading_route,
+                    "漫画ページ経路を推論してMAFへ格納する",
+                );
+            });
+            if self.infer_reading_route {
+                ui.horizontal(|ui| {
+                    ui.label("comic_readingNum");
+                    ui.text_edit_singleline(&mut self.comic_reading_root);
+                    if ui.button("選択").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                            self.comic_reading_root = path.to_string_lossy().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Python");
+                    ui.text_edit_singleline(&mut self.python);
+                    ui.label("推論中もGUIは応答します。GPU利用を推奨します。");
+                });
+            }
+            ui.horizontal(|ui| {
                 ui.label("エンコード速度");
                 ui.add(
                     egui::Slider::new(&mut self.encode_speed, 1..=10).text("1=高圧縮 / 10=高速"),
@@ -786,6 +852,11 @@ impl GuiApp {
             author: non_empty_string(&self.author),
             language: non_empty_string(&self.language),
             reading_direction: self.reading_direction,
+            reading_route: ReadingRouteOptions {
+                enabled: self.infer_reading_route,
+                engine_root: PathBuf::from(self.comic_reading_root.trim()),
+                python: PathBuf::from(self.python.trim()),
+            },
         };
         let (sender, receiver) = mpsc::channel();
         let paused = Arc::clone(&self.paused);
@@ -806,7 +877,7 @@ impl GuiApp {
                 match message {
                     WorkerMessage::Planned { total } => {
                         self.progress_total = total;
-                        self.log.push(format!("変換対象: {} 件", total));
+                        self.log.push(format!("変換対象: {total} 件"));
                     }
                     WorkerMessage::Progress {
                         current,
@@ -1106,6 +1177,8 @@ fn convert_batch_source(
         author: options.author.clone(),
         language: options.language.clone(),
         reading_direction: options.reading_direction,
+        reading_route: options.reading_route.clone(),
+        reading_route_metadata: None,
         source_metadata: None,
         progress_log: Some(sender),
     })?;
@@ -1223,6 +1296,8 @@ fn args_for_group(
         author: options.author.clone(),
         language: options.language.clone(),
         reading_direction: options.reading_direction,
+        reading_route: options.reading_route.clone(),
+        reading_route_metadata: None,
         source_metadata: None,
         progress_log: Some(sender),
     }
@@ -1334,7 +1409,7 @@ fn volume_label_for_path(root: &Path, group_dir: &Path) -> String {
     {
         let name = component.as_os_str().to_string_lossy();
         if let Some(number) = detect_single_volume_number(&name) {
-            return format!("v{:02}", number);
+            return format!("v{number:02}");
         }
     }
     sanitize_file_stem(
@@ -1544,6 +1619,12 @@ fn to_effective_from_pack(args: PackArgs) -> Result<EffectivePackArgs> {
         author: args.author,
         language: args.language,
         reading_direction: args.reading_direction,
+        reading_route: ReadingRouteOptions {
+            enabled: args.infer_reading_route,
+            engine_root: args.comic_reading_root,
+            python: args.python,
+        },
+        reading_route_metadata: None,
         source_metadata: None,
         progress_log: None,
     })
@@ -1569,6 +1650,12 @@ fn to_effective_from_upgrade(args: UpgradeArgs) -> Result<EffectivePackArgs> {
         author: args.author,
         language: args.language,
         reading_direction: args.reading_direction,
+        reading_route: ReadingRouteOptions {
+            enabled: args.infer_reading_route,
+            engine_root: args.comic_reading_root,
+            python: args.python,
+        },
+        reading_route_metadata: None,
         source_metadata: Some(read_maf_index(&args.input)?["metadata"].clone()),
         progress_log: None,
     })
@@ -1629,11 +1716,31 @@ fn pack(args: EffectivePackArgs) -> Result<()> {
     pack_pages(args, pages)
 }
 
-fn pack_pages(args: EffectivePackArgs, pages: Vec<PageInput>) -> Result<()> {
+fn pack_pages(mut args: EffectivePackArgs, pages: Vec<PageInput>) -> Result<()> {
     let input = fs::canonicalize(&args.input).unwrap_or_else(|_| args.input.clone());
     let output = args.output.clone();
     let preset_data = preset(args.preset_name);
     let total = pages.len();
+    let route_guides = if args.reading_route.enabled {
+        send_pack_log(
+            &args,
+            format!(
+                "漫画ページ経路の推論を開始: {} ページ / engine={}",
+                total,
+                args.reading_route.engine_root.display()
+            ),
+        );
+        let (mut metadata, guides) = infer_reading_routes(&args, &pages)?;
+        metadata["reading_direction"] = json!(args.reading_direction);
+        args.reading_route_metadata = Some(metadata);
+        send_pack_log(
+            &args,
+            format!("漫画ページ経路の推論完了: {} ページ", guides.len()),
+        );
+        guides
+    } else {
+        vec![None; total]
+    };
     let worker_threads = worker_threads_for(&args, total);
     let worker_stack_size = 16 * 1024 * 1024;
     send_pack_log(
@@ -1671,8 +1778,14 @@ fn pack_pages(args: EffectivePackArgs, pages: Vec<PageInput>) -> Result<()> {
                         page_input.name
                     ),
                 );
-                encode_page(page_input, index, &args, &preset_data)
-                    .with_context(|| format!("failed to encode {}", page_input.name))
+                encode_page(
+                    page_input,
+                    index,
+                    &args,
+                    &preset_data,
+                    route_guides[index].as_ref(),
+                )
+                .with_context(|| format!("failed to encode {}", page_input.name))
             })
             .collect()
     });
@@ -1714,6 +1827,136 @@ fn pack_pages(args: EffectivePackArgs, pages: Vec<PageInput>) -> Result<()> {
         ),
     );
     Ok(())
+}
+
+fn infer_reading_routes(
+    args: &EffectivePackArgs,
+    pages: &[PageInput],
+) -> Result<(Value, Vec<Option<Value>>)> {
+    let engine_root = fs::canonicalize(&args.reading_route.engine_root).with_context(|| {
+        format!(
+            "comic_readingNumが見つかりません: {}",
+            args.reading_route.engine_root.display()
+        )
+    })?;
+    let inference_program = engine_root
+        .join("tools")
+        .join("infer_mask2former_instance_order_poc.py");
+    if !inference_program.is_file() {
+        bail!(
+            "comic_readingNumの推論プログラムが見つかりません: {}",
+            inference_program.display()
+        );
+    }
+
+    let temp = tempfile::tempdir().context("推論用一時フォルダを作成できません")?;
+    let input_dir = temp.path().join("pages");
+    let work_dir = temp.path().join("work");
+    let bridge_path = temp.path().join("infer_maf_reading_routes.py");
+    let output_path = temp.path().join("reading_routes.json");
+    fs::create_dir_all(&input_dir)?;
+    fs::create_dir_all(&work_dir)?;
+    fs::write(&bridge_path, READING_ROUTE_BRIDGE)?;
+
+    for (index, page) in pages.iter().enumerate() {
+        let source_format = image::guess_format(&page.data)
+            .with_context(|| format!("推論用画像形式を判定できません: {}", page.name))?;
+        let decoded = ImageReader::with_format(Cursor::new(&page.data), source_format)
+            .decode()
+            .with_context(|| format!("推論用画像を読めません: {}", page.name))?;
+        let normalized = apply_exif_orientation(decoded, &page.data).to_rgb8();
+        let output = input_dir.join(format!("p{:05}.png", index + 1));
+        let mut file = File::create(&output)?;
+        PngEncoder::new(&mut file).write_image(
+            normalized.as_raw(),
+            normalized.width(),
+            normalized.height(),
+            ExtendedColorType::Rgb8,
+        )?;
+    }
+
+    let python = if args.reading_route.python.as_os_str().is_empty() {
+        Path::new("python")
+    } else {
+        args.reading_route.python.as_path()
+    };
+    let result = ProcessCommand::new(python)
+        .arg(&bridge_path)
+        .arg("--engine-root")
+        .arg(&engine_root)
+        .arg("--input-dir")
+        .arg(&input_dir)
+        .arg("--work-dir")
+        .arg(&work_dir)
+        .arg("--output")
+        .arg(&output_path)
+        .output()
+        .with_context(|| format!("Pythonを起動できません: {}", python.display()))?;
+
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    for line in stdout
+        .lines()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        send_pack_log(args, format!("推論: {line}"));
+    }
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "漫画ページ経路の推論に失敗しました (exit={}):\n{}",
+            result.status,
+            detail
+        );
+    }
+
+    let bundle: Value = serde_json::from_slice(
+        &fs::read(&output_path)
+            .with_context(|| format!("経路出力が見つかりません: {}", output_path.display()))?,
+    )?;
+    let metadata = bundle["reading_route"]
+        .as_object()
+        .ok_or_else(|| anyhow!("経路出力にreading_routeがありません"))?;
+    let page_routes = bundle["pages"]
+        .as_array()
+        .ok_or_else(|| anyhow!("経路出力にpagesがありません"))?;
+    if page_routes.len() != pages.len() {
+        bail!(
+            "推論ページ数が一致しません: input={} route={}",
+            pages.len(),
+            page_routes.len()
+        );
+    }
+    let mut guides = vec![None; pages.len()];
+    for route in page_routes {
+        let index = route["page_index"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("経路ページにpage_indexがありません"))?
+            as usize;
+        if index >= guides.len() || guides[index].is_some() {
+            bail!("経路ページ番号が不正または重複しています: {index}");
+        }
+        let guide = route["guide"]
+            .as_object()
+            .ok_or_else(|| anyhow!("経路ページ{index}にguideがありません"))?;
+        guides[index] = Some(Value::Object(guide.clone()));
+    }
+    if guides.iter().any(Option::is_none) {
+        bail!("一部ページの経路が生成されませんでした");
+    }
+    Ok((Value::Object(metadata.clone()), guides))
 }
 
 fn worker_threads_for(args: &EffectivePackArgs, page_count: usize) -> usize {
@@ -1825,8 +2068,7 @@ fn read_maf_pages(input: &Path) -> Result<Vec<PageInput>> {
             .ok_or_else(|| anyhow!("MAFページチャンク合計サイズがオーバーフローしました"))?;
         if total_chunk_bytes > MAX_MAF_UPGRADE_INPUT_BYTES {
             bail!(
-                "MAFアップグレード入力が大きすぎます: {} bytes。分割して変換してください。",
-                total_chunk_bytes
+                "MAFアップグレード入力が大きすぎます: {total_chunk_bytes} bytes。分割して変換してください。"
             );
         }
     }
@@ -1936,6 +2178,7 @@ fn encode_page(
     index: usize,
     args: &EffectivePackArgs,
     preset_data: &Preset,
+    guide: Option<&Value>,
 ) -> Result<EncodedPage> {
     let source_format = image::guess_format(&page_input.data)?;
     let reader = ImageReader::with_format(Cursor::new(&page_input.data), source_format);
@@ -2019,7 +2262,19 @@ fn encode_page(
         page[variant.role] = entry;
     }
 
+    if let Some(guide) = guide {
+        let mut guide = guide.clone();
+        page["source"]["sha256"] = json!(sha256_hex(&page_input.data));
+        page["image"]["sha256"] = json!(sha256_hex(&variants[0].data));
+        guide["bound_image_sha256"] = page["image"]["sha256"].clone();
+        page["guide"] = guide;
+    }
+
     Ok(EncodedPage { page, variants })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn apply_exif_orientation(image: DynamicImage, data: &[u8]) -> DynamicImage {
@@ -2166,7 +2421,7 @@ fn build_index(
     input: &Path,
     pages: &[Value],
 ) -> Value {
-    json!({
+    let mut index = json!({
         "format": "MAF",
         "version": "0.1",
         "mode": "resized_page",
@@ -2198,7 +2453,12 @@ fn build_index(
             "max_memory_mb": 256,
         },
         "pages": pages,
-    })
+    });
+    if let Some(metadata) = &args.reading_route_metadata {
+        index["extensions"] = json!({"comic_reading_route": "1.0"});
+        index["reading_route"] = metadata.clone();
+    }
+    index
 }
 
 fn build_metadata(args: &EffectivePackArgs, input: &Path) -> Value {
@@ -2332,7 +2592,7 @@ fn read_maf_header(path: &Path) -> Result<Header> {
     let size = u32::from_le_bytes(len) as usize;
     let capacity = HEADER_SIZE - MAGIC.len() - 4;
     if size > capacity {
-        bail!("MAF header JSON is too large: {} bytes", size);
+        bail!("MAF header JSON is too large: {size} bytes");
     }
     let mut payload = vec![0_u8; size];
     file.read_exact(&mut payload)?;
@@ -2397,6 +2657,10 @@ fn validate_maf(path: &Path) -> Result<()> {
     let pages = index["pages"]
         .as_array()
         .ok_or_else(|| anyhow!("index pages is not an array"))?;
+    let has_reading_routes = index["extensions"]["comic_reading_route"].as_str() == Some("1.0");
+    if has_reading_routes && !index["reading_route"].is_object() {
+        bail!("comic_reading_route拡張にreading_routeメタデータがありません");
+    }
     for page in pages {
         let role = "image";
         let chunk = &page[role];
@@ -2415,6 +2679,17 @@ fn validate_maf(path: &Path) -> Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         let mut data = vec![0_u8; size];
         file.read_exact(&mut data)?;
+        if let Some(expected) = chunk["sha256"].as_str() {
+            let actual = sha256_hex(&data);
+            if actual != expected {
+                bail!("画像SHA-256が一致しません: {}", page["id"]);
+            }
+        } else if has_reading_routes {
+            bail!("経路付きページに画像SHA-256がありません: {}", page["id"]);
+        }
+        if has_reading_routes {
+            validate_page_guide(page)?;
+        }
     }
     let backup_end = header
         .backup_index_offset
@@ -2428,6 +2703,89 @@ fn validate_maf(path: &Path) -> Result<()> {
     file.read_exact(&mut backup)?;
     if backup != index_data {
         bail!("Backup index differs from primary index.");
+    }
+    Ok(())
+}
+
+fn validate_page_guide(page: &Value) -> Result<()> {
+    let page_id = page["id"].as_str().unwrap_or("unknown");
+    let guide = page["guide"]
+        .as_object()
+        .ok_or_else(|| anyhow!("経路付きページにguideがありません: {page_id}"))?;
+    let image_sha = page["image"]["sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("画像SHA-256がありません: {page_id}"))?;
+    if guide.get("bound_image_sha256").and_then(Value::as_str) != Some(image_sha) {
+        bail!("guideと画像SHA-256の結合が不正です: {page_id}");
+    }
+    let mode = guide
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("guide modeがありません: {page_id}"))?;
+    if !matches!(mode, "guided" | "page" | "manual") {
+        bail!("guide modeが不正です: {page_id} {mode}");
+    }
+    let steps = guide
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("guide stepsが配列ではありません: {page_id}"))?;
+    if (mode == "guided") == steps.is_empty() {
+        bail!("guide modeとsteps数が一致しません: {page_id}");
+    }
+    let mut step_ids = HashSet::new();
+    for step in steps {
+        let step_id = step["step_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("step_idがありません: {page_id}"))?;
+        if !step_ids.insert(step_id) {
+            bail!("step_idが重複しています: {page_id} {step_id}");
+        }
+        validate_normalized_array(&step["center_norm"], 2, page_id, "center_norm")?;
+        validate_normalized_array(&step["source_bbox_norm"], 4, page_id, "source_bbox_norm")?;
+        let bbox = step["source_bbox_norm"].as_array().unwrap();
+        if bbox[0].as_f64().unwrap() >= bbox[2].as_f64().unwrap()
+            || bbox[1].as_f64().unwrap() >= bbox[3].as_f64().unwrap()
+        {
+            bail!("source_bbox_normが不正です: {page_id} {step_id}");
+        }
+        let zoom = step["zoom_multiplier"]
+            .as_f64()
+            .ok_or_else(|| anyhow!("zoom_multiplierがありません: {page_id} {step_id}"))?;
+        if !zoom.is_finite() || zoom <= 0.0 || zoom > 32.0 {
+            bail!("zoom_multiplierが安全範囲外です: {page_id} {step_id}");
+        }
+        let segment_index = step["segment_index"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("segment_indexがありません: {page_id} {step_id}"))?;
+        let segment_count = step["segment_count"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("segment_countがありません: {page_id} {step_id}"))?;
+        if segment_index == 0 || segment_count == 0 || segment_index > segment_count {
+            bail!("segment番号が不正です: {page_id} {step_id}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_normalized_array(
+    value: &Value,
+    expected_len: usize,
+    page_id: &str,
+    field: &str,
+) -> Result<()> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| anyhow!("{field}が配列ではありません: {page_id}"))?;
+    if values.len() != expected_len {
+        bail!("{field}の要素数が不正です: {page_id}");
+    }
+    for item in values {
+        let number = item
+            .as_f64()
+            .ok_or_else(|| anyhow!("{field}に数値以外があります: {page_id}"))?;
+        if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+            bail!("{field}が正規化範囲外です: {page_id}");
+        }
     }
     Ok(())
 }
@@ -2454,6 +2812,23 @@ fn inspect(args: InspectArgs) -> Result<()> {
         "backup_index: offset={} size={}",
         header.backup_index_offset, header.backup_index_size
     );
+    if let Some(version) = index["extensions"]["comic_reading_route"].as_str() {
+        let guided = index["pages"]
+            .as_array()
+            .map(|pages| {
+                pages
+                    .iter()
+                    .filter(|page| page["guide"]["mode"] == "guided")
+                    .count()
+            })
+            .unwrap_or(0);
+        println!(
+            "comic_reading_route: v{} guided={} fallback={}",
+            version,
+            guided,
+            header.page_count.saturating_sub(guided)
+        );
+    }
     if let Some(pages) = index["pages"].as_array() {
         for page in pages.iter().take(args.limit) {
             println!(
@@ -2501,6 +2876,79 @@ mod tests {
     }
 
     #[test]
+    fn reading_route_is_bound_to_encoded_page() -> Result<()> {
+        let image = RgbImage::from_pixel(100, 200, Rgb([255, 255, 255]));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image).write_to(&mut cursor, ImageFormat::Png)?;
+        let input = PageInput {
+            name: "001.png".to_string(),
+            suffix: "png".to_string(),
+            data: cursor.into_inner(),
+        };
+        let args = EffectivePackArgs {
+            input: PathBuf::from("book.zip"),
+            output: PathBuf::from("book.maf"),
+            preset_name: PresetName::MangaStandardResized,
+            max_width: 100,
+            max_height: 200,
+            resize_policy: ResizePolicy::FitMax,
+            resize_filter: ResizeFilter::Lanczos3,
+            sharpen: Sharpen::None,
+            validate: true,
+            quiet: true,
+            threads: None,
+            encode_speed: DEFAULT_AVIF_SPEED,
+            codec: OutputCodec::Png,
+            title: None,
+            author: None,
+            language: Some("ja".to_string()),
+            reading_direction: ReadingDirection::Rtl,
+            reading_route: ReadingRouteOptions {
+                enabled: true,
+                engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
+                python: PathBuf::from("python"),
+            },
+            reading_route_metadata: Some(json!({
+                "schema_version": "1.0",
+                "reading_direction": "rtl"
+            })),
+            source_metadata: None,
+            progress_log: None,
+        };
+        let guide = json!({
+            "schema_version": "1.0",
+            "mode": "guided",
+            "reason": "regular_panel_layout",
+            "steps": [{
+                "step_id": "p0001_s001",
+                "unit_id": "unit_1",
+                "panel_order": 1,
+                "segment_index": 1,
+                "segment_count": 1,
+                "unit_type": "panel",
+                "source_bbox_norm": [0.1, 0.1, 0.9, 0.9],
+                "center_norm": [0.5, 0.5],
+                "zoom_multiplier": 3.2,
+                "confidence": 0.9,
+                "reason": "base_reading_zoom"
+            }]
+        });
+        let preset_data = preset(args.preset_name);
+        let encoded = encode_page(&input, 0, &args, &preset_data, Some(&guide))?;
+        let image_sha = encoded.page["image"]["sha256"].as_str().unwrap();
+        assert_eq!(image_sha.len(), 64);
+        assert_eq!(
+            encoded.page["guide"]["bound_image_sha256"],
+            encoded.page["image"]["sha256"]
+        );
+        validate_page_guide(&encoded.page)?;
+        let index = build_index(&args, &preset_data, &args.input, &[encoded.page]);
+        assert_eq!(index["extensions"]["comic_reading_route"], "1.0");
+        assert_eq!(index["reading_route"]["schema_version"], "1.0");
+        Ok(())
+    }
+
+    #[test]
     fn pack_and_validate_zip_smoke() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let zip_path = temp.path().join("book.zip");
@@ -2536,6 +2984,12 @@ mod tests {
             author: None,
             language: Some("ja".to_string()),
             reading_direction: ReadingDirection::Rtl,
+            reading_route: ReadingRouteOptions {
+                enabled: false,
+                engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
+                python: PathBuf::from("python"),
+            },
+            reading_route_metadata: None,
             source_metadata: None,
             progress_log: None,
         };
@@ -2590,6 +3044,12 @@ mod tests {
             author: Some("Old Author".to_string()),
             language: Some("ja".to_string()),
             reading_direction: ReadingDirection::Rtl,
+            reading_route: ReadingRouteOptions {
+                enabled: false,
+                engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
+                python: PathBuf::from("python"),
+            },
+            reading_route_metadata: None,
             source_metadata: None,
             progress_log: None,
         };
@@ -2739,6 +3199,11 @@ mod tests {
             author: None,
             language: Some("ja".to_string()),
             reading_direction: ReadingDirection::Rtl,
+            reading_route: ReadingRouteOptions {
+                enabled: false,
+                engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
+                python: PathBuf::from("python"),
+            },
         };
         let source = BatchSource {
             input: zip_path.clone(),

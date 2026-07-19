@@ -563,3 +563,16 @@ let targetZoomScale = fitWidthZoom * step.zoomMultiplier
 4. `mafpack inspect --json` と validator に guide 検査を追加する。
 5. 既存171ページと回帰対象ページで変換・検証する。
 6. iPhone Reader に Index decode、ガイド移動、手動復帰、フォールバックを実装する。
+
+## 18. `mafpack` 実装
+
+`mafpack`では次のCLIで本プロファイルを生成する。
+
+```powershell
+.\target\release\mafpack.exe pack .\book.zip .\book.maf `
+  --infer-reading-route `
+  --comic-reading-root A:\comic_readingNum `
+  --python python
+```
+
+GUIでは`漫画ページ経路を推論してMAFへ格納する`を有効にする。推論を有効にしない従来変換では、経路拡張とSHA-256フィールドを追加せず、従来のMAF v0.1出力を維持する。
