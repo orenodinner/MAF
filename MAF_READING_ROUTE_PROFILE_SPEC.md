@@ -576,3 +576,9 @@ let targetZoomScale = fitWidthZoom * step.zoomMultiplier
 ```
 
 GUIでは`漫画ページ経路を推論してMAFへ格納する`を有効にする。推論を有効にしない従来変換では、経路拡張とSHA-256フィールドを追加せず、従来のMAF v0.1出力を維持する。
+
+生成時の台詞検出はProduction v1の正式設定である`auto`を既定で使用する。CLIでは`--reading-route-speech auto`、GUIでは`Production v1（auto）`と表示する。`heuristic`と`none`は検証用の非Production設定であり、格納する本プロファイルのschemaには影響しない。
+
+向き補正が不要なJPEG/PNG/WebPは推論用PNGへ再エンコードせず、経路生成に不要な検出JSON・マスク出力を省略する。コマ候補はProduction v1のMask2FormerとYOLOから生成し、`candidate_action_integrated_v1`でKEEP / REMOVE / RECOVERを決定し、`reading_order_integrated_v1`で順序を決定する。同じページデータ、モデル、推論実装、台詞検出モード、GPUバッチに対する経路bundleは`comic_readingNum/.cache/maf_reading_routes`から再利用できる。キャッシュを利用した場合も、ページ数、ページ名、guide構造を検証してからIndexへ格納する。
+
+`auto`台詞検出では、同じNDLOCRモデル・CPU設定・信頼度閾値を維持したまま未処理ページを1回のプロセスで事前処理し、従来と同じ画像SHA-256単位の結果キャッシュへ保存してよい。

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -89,6 +89,10 @@ struct Cli {
     comic_reading_root: PathBuf,
     #[arg(long, default_value = "python")]
     python: PathBuf,
+    #[arg(long, value_enum, default_value_t = ReadingRouteSpeech::Auto)]
+    reading_route_speech: ReadingRouteSpeech,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    reading_route_batch_size: u8,
 }
 
 #[derive(Subcommand)]
@@ -143,6 +147,10 @@ struct PackArgs {
     comic_reading_root: PathBuf,
     #[arg(long, default_value = "python")]
     python: PathBuf,
+    #[arg(long, value_enum, default_value_t = ReadingRouteSpeech::Auto)]
+    reading_route_speech: ReadingRouteSpeech,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    reading_route_batch_size: u8,
 }
 
 #[derive(Parser, Clone)]
@@ -185,6 +193,10 @@ struct UpgradeArgs {
     comic_reading_root: PathBuf,
     #[arg(long, default_value = "python")]
     python: PathBuf,
+    #[arg(long, value_enum, default_value_t = ReadingRouteSpeech::Auto)]
+    reading_route_speech: ReadingRouteSpeech,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    reading_route_batch_size: u8,
 }
 
 #[derive(Parser)]
@@ -251,6 +263,13 @@ enum ReadingDirection {
     Vertical,
 }
 
+#[derive(Copy, Clone, ValueEnum, PartialEq, Eq)]
+enum ReadingRouteSpeech {
+    Heuristic,
+    Auto,
+    None,
+}
+
 #[derive(Clone)]
 struct Preset {
     name: &'static str,
@@ -290,6 +309,8 @@ struct ReadingRouteOptions {
     enabled: bool,
     engine_root: PathBuf,
     python: PathBuf,
+    speech: ReadingRouteSpeech,
+    batch_size: u8,
 }
 
 #[derive(Clone)]
@@ -367,6 +388,8 @@ fn main() -> Result<()> {
                     enabled: cli.infer_reading_route,
                     engine_root: cli.comic_reading_root,
                     python: cli.python,
+                    speech: cli.reading_route_speech,
+                    batch_size: cli.reading_route_batch_size,
                 },
                 reading_route_metadata: None,
                 source_metadata: None,
@@ -458,6 +481,8 @@ struct GuiApp {
     infer_reading_route: bool,
     comic_reading_root: String,
     python: String,
+    reading_route_speech: ReadingRouteSpeech,
+    reading_route_batch_size: u8,
     running: bool,
     paused: Arc<AtomicBool>,
     receiver: Option<mpsc::Receiver<WorkerMessage>>,
@@ -490,6 +515,8 @@ impl Default for GuiApp {
             infer_reading_route: false,
             comic_reading_root: DEFAULT_COMIC_READING_ROOT.to_string(),
             python: "python".to_string(),
+            reading_route_speech: ReadingRouteSpeech::Auto,
+            reading_route_batch_size: 1,
             running: false,
             paused: Arc::new(AtomicBool::new(false)),
             receiver: None,
@@ -724,7 +751,28 @@ impl eframe::App for GuiApp {
                 ui.horizontal(|ui| {
                     ui.label("Python");
                     ui.text_edit_singleline(&mut self.python);
-                    ui.label("推論中もGUIは応答します。GPU利用を推奨します。");
+                    ui.label("台詞検出");
+                    egui::ComboBox::from_id_salt("reading_route_speech")
+                        .selected_text(reading_route_speech_label(self.reading_route_speech))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.reading_route_speech,
+                                ReadingRouteSpeech::Heuristic,
+                                "高速（非Production）",
+                            );
+                            ui.selectable_value(
+                                &mut self.reading_route_speech,
+                                ReadingRouteSpeech::Auto,
+                                "Production v1（auto）",
+                            );
+                            ui.selectable_value(
+                                &mut self.reading_route_speech,
+                                ReadingRouteSpeech::None,
+                                "台詞補正なし",
+                            );
+                        });
+                    ui.label("GPUバッチ");
+                    ui.add(egui::DragValue::new(&mut self.reading_route_batch_size).range(1..=16));
                 });
             }
             ui.horizontal(|ui| {
@@ -856,6 +904,8 @@ impl GuiApp {
                 enabled: self.infer_reading_route,
                 engine_root: PathBuf::from(self.comic_reading_root.trim()),
                 python: PathBuf::from(self.python.trim()),
+                speech: self.reading_route_speech,
+                batch_size: self.reading_route_batch_size,
             },
         };
         let (sender, receiver) = mpsc::channel();
@@ -1590,6 +1640,22 @@ fn reading_direction_label(value: ReadingDirection) -> &'static str {
     }
 }
 
+fn reading_route_speech_label(value: ReadingRouteSpeech) -> &'static str {
+    match value {
+        ReadingRouteSpeech::Heuristic => "高速（非Production）",
+        ReadingRouteSpeech::Auto => "Production v1（auto）",
+        ReadingRouteSpeech::None => "台詞補正なし",
+    }
+}
+
+fn reading_route_speech_name(value: ReadingRouteSpeech) -> &'static str {
+    match value {
+        ReadingRouteSpeech::Heuristic => "heuristic",
+        ReadingRouteSpeech::Auto => "auto",
+        ReadingRouteSpeech::None => "none",
+    }
+}
+
 fn non_empty_string(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1623,6 +1689,8 @@ fn to_effective_from_pack(args: PackArgs) -> Result<EffectivePackArgs> {
             enabled: args.infer_reading_route,
             engine_root: args.comic_reading_root,
             python: args.python,
+            speech: args.reading_route_speech,
+            batch_size: args.reading_route_batch_size,
         },
         reading_route_metadata: None,
         source_metadata: None,
@@ -1654,6 +1722,8 @@ fn to_effective_from_upgrade(args: UpgradeArgs) -> Result<EffectivePackArgs> {
             enabled: args.infer_reading_route,
             engine_root: args.comic_reading_root,
             python: args.python,
+            speech: args.reading_route_speech,
+            batch_size: args.reading_route_batch_size,
         },
         reading_route_metadata: None,
         source_metadata: Some(read_maf_index(&args.input)?["metadata"].clone()),
@@ -1725,9 +1795,11 @@ fn pack_pages(mut args: EffectivePackArgs, pages: Vec<PageInput>) -> Result<()> 
         send_pack_log(
             &args,
             format!(
-                "漫画ページ経路の推論を開始: {} ページ / engine={}",
+                "漫画ページ経路の推論を開始: {} ページ / engine={} / speech={} / batch={}",
                 total,
-                args.reading_route.engine_root.display()
+                args.reading_route.engine_root.display(),
+                reading_route_speech_name(args.reading_route.speech),
+                args.reading_route.batch_size,
             ),
         );
         let (mut metadata, guides) = infer_reading_routes(&args, &pages)?;
@@ -1849,6 +1921,36 @@ fn infer_reading_routes(
         );
     }
 
+    let cache_key = reading_route_cache_key(
+        &engine_root,
+        pages,
+        args.reading_route.speech,
+        args.reading_route.batch_size,
+    )?;
+    let cache_dir = engine_root.join(".cache").join("maf_reading_routes");
+    let cache_path = cache_dir.join(format!("{cache_key}.json"));
+    if cache_path.is_file() {
+        match fs::read(&cache_path)
+            .context("経路キャッシュを読めません")
+            .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
+            .and_then(|bundle| parse_route_bundle(&bundle, pages))
+        {
+            Ok(routes) => {
+                send_pack_log(
+                    args,
+                    format!("漫画ページ経路キャッシュを再利用: {}", cache_path.display()),
+                );
+                return Ok(routes);
+            }
+            Err(error) => {
+                send_pack_log(
+                    args,
+                    format!("経路キャッシュを無視して再推論します: {error}"),
+                );
+            }
+        }
+    }
+
     let temp = tempfile::tempdir().context("推論用一時フォルダを作成できません")?;
     let input_dir = temp.path().join("pages");
     let work_dir = temp.path().join("work");
@@ -1858,29 +1960,15 @@ fn infer_reading_routes(
     fs::create_dir_all(&work_dir)?;
     fs::write(&bridge_path, READING_ROUTE_BRIDGE)?;
 
-    for (index, page) in pages.iter().enumerate() {
-        let source_format = image::guess_format(&page.data)
-            .with_context(|| format!("推論用画像形式を判定できません: {}", page.name))?;
-        let decoded = ImageReader::with_format(Cursor::new(&page.data), source_format)
-            .decode()
-            .with_context(|| format!("推論用画像を読めません: {}", page.name))?;
-        let normalized = apply_exif_orientation(decoded, &page.data).to_rgb8();
-        let output = input_dir.join(format!("p{:05}.png", index + 1));
-        let mut file = File::create(&output)?;
-        PngEncoder::new(&mut file).write_image(
-            normalized.as_raw(),
-            normalized.width(),
-            normalized.height(),
-            ExtendedColorType::Rgb8,
-        )?;
-    }
+    prepare_inference_pages(pages, &input_dir)?;
 
     let python = if args.reading_route.python.as_os_str().is_empty() {
         Path::new("python")
     } else {
         args.reading_route.python.as_path()
     };
-    let result = ProcessCommand::new(python)
+    let mut child = ProcessCommand::new(python)
+        .arg("-u")
         .arg(&bridge_path)
         .arg("--engine-root")
         .arg(&engine_root)
@@ -1890,24 +1978,43 @@ fn infer_reading_routes(
         .arg(&work_dir)
         .arg("--output")
         .arg(&output_path)
-        .output()
+        .arg("--speech-text")
+        .arg(reading_route_speech_name(args.reading_route.speech))
+        .arg("--batch-size")
+        .arg(args.reading_route.batch_size.max(1).to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .with_context(|| format!("Pythonを起動できません: {}", python.display()))?;
 
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    for line in stdout
-        .lines()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        send_pack_log(args, format!("推論: {line}"));
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("推論プロセスのstderrを取得できません"))?;
+    let stderr_reader = thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            lines.push(line);
+            if lines.len() > 80 {
+                lines.remove(0);
+            }
+        }
+        lines
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("推論プロセスのstdoutを取得できません"))?;
+    for line in BufReader::new(stdout).lines() {
+        send_pack_log(args, format!("推論: {}", line?));
     }
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        let detail = stderr
-            .lines()
+    let status = child.wait()?;
+    let stderr_lines = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("推論stderr readerが異常終了しました"))?;
+    if !status.success() {
+        let detail = stderr_lines
+            .into_iter()
             .rev()
             .take(20)
             .collect::<Vec<_>>()
@@ -1915,17 +2022,28 @@ fn infer_reading_routes(
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
-        bail!(
-            "漫画ページ経路の推論に失敗しました (exit={}):\n{}",
-            result.status,
-            detail
-        );
+        bail!("漫画ページ経路の推論に失敗しました (exit={status}):\n{detail}");
     }
 
-    let bundle: Value = serde_json::from_slice(
-        &fs::read(&output_path)
-            .with_context(|| format!("経路出力が見つかりません: {}", output_path.display()))?,
-    )?;
+    let bundle_bytes = fs::read(&output_path)
+        .with_context(|| format!("経路出力が見つかりません: {}", output_path.display()))?;
+    let bundle: Value = serde_json::from_slice(&bundle_bytes)?;
+    let routes = parse_route_bundle(&bundle, pages)?;
+    if fs::create_dir_all(&cache_dir).is_ok() {
+        let _ = fs::remove_file(&cache_path);
+        if let Ok(mut cache) = NamedTempFile::new_in(&cache_dir) {
+            if cache.write_all(&bundle_bytes).is_ok() && cache.persist(&cache_path).is_ok() {
+                send_pack_log(
+                    args,
+                    format!("漫画ページ経路キャッシュを保存: {}", cache_path.display()),
+                );
+            }
+        }
+    }
+    Ok(routes)
+}
+
+fn parse_route_bundle(bundle: &Value, pages: &[PageInput]) -> Result<(Value, Vec<Option<Value>>)> {
     let metadata = bundle["reading_route"]
         .as_object()
         .ok_or_else(|| anyhow!("経路出力にreading_routeがありません"))?;
@@ -1957,6 +2075,91 @@ fn infer_reading_routes(
         bail!("一部ページの経路が生成されませんでした");
     }
     Ok((Value::Object(metadata.clone()), guides))
+}
+
+fn prepare_inference_pages(pages: &[PageInput], input_dir: &Path) -> Result<()> {
+    for (index, page) in pages.iter().enumerate() {
+        let direct_copy = matches!(page.suffix.as_str(), "jpg" | "jpeg" | "png" | "webp")
+            && exif_orientation_value(&page.data) == 1;
+        if direct_copy {
+            fs::write(
+                input_dir.join(format!("p{:05}.{}", index + 1, page.suffix)),
+                &page.data,
+            )?;
+            continue;
+        }
+
+        let source_format = image::guess_format(&page.data)
+            .with_context(|| format!("推論用画像形式を判定できません: {}", page.name))?;
+        let decoded = ImageReader::with_format(Cursor::new(&page.data), source_format)
+            .decode()
+            .with_context(|| format!("推論用画像を読めません: {}", page.name))?;
+        let normalized = apply_exif_orientation(decoded, &page.data).to_rgb8();
+        let output = input_dir.join(format!("p{:05}.png", index + 1));
+        let mut file = File::create(&output)?;
+        PngEncoder::new(&mut file).write_image(
+            normalized.as_raw(),
+            normalized.width(),
+            normalized.height(),
+            ExtendedColorType::Rgb8,
+        )?;
+    }
+    Ok(())
+}
+
+fn reading_route_cache_key(
+    engine_root: &Path,
+    pages: &[PageInput],
+    speech: ReadingRouteSpeech,
+    batch_size: u8,
+) -> Result<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"maf-reading-route-cache-v2\0");
+    digest.update(READING_ROUTE_BRIDGE.as_bytes());
+    digest.update(reading_route_speech_name(speech).as_bytes());
+    digest.update([batch_size.max(1)]);
+    for page in pages {
+        digest.update((page.data.len() as u64).to_le_bytes());
+        digest.update(&page.data);
+    }
+    for relative in [
+        "config/production_inference_v1.json",
+        "tools/infer_mask2former_instance_order_poc.py",
+        "tools/infer_segmentation_order_poc.py",
+        "src/manga_reading_engine",
+        "models/trained/mask2former_integrated_v1",
+        "models/trained/reading_order_integrated_v1.json",
+        "models/trained/candidate_action_integrated_v1.joblib",
+        "models/trained/combined_onepage_frame_v3/best.pt",
+        "models/trained/panel_count_integrated_v1/best.pt",
+    ] {
+        update_path_metadata_digest(&mut digest, &engine_root.join(relative))?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn update_path_metadata_digest(digest: &mut Sha256, path: &Path) -> Result<()> {
+    if path.is_dir() {
+        let mut entries = fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            if entry.path().is_file() {
+                update_path_metadata_digest(digest, &entry.path())?;
+            }
+        }
+        return Ok(());
+    }
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("推論モデルが見つかりません: {}", path.display()))?;
+    digest.update(path.to_string_lossy().as_bytes());
+    digest.update(metadata.len().to_le_bytes());
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+    {
+        digest.update(duration.as_secs().to_le_bytes());
+        digest.update(duration.subsec_nanos().to_le_bytes());
+    }
+    Ok(())
 }
 
 fn worker_threads_for(args: &EffectivePackArgs, page_count: usize) -> usize {
@@ -2278,13 +2481,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn apply_exif_orientation(image: DynamicImage, data: &[u8]) -> DynamicImage {
-    let Ok(exif) = ExifReader::new().read_from_container(&mut Cursor::new(data)) else {
-        return image;
-    };
-    let Some(field) = exif.get_field(Tag::Orientation, In::PRIMARY) else {
-        return image;
-    };
-    match field.value.get_uint(0).unwrap_or(1) {
+    match exif_orientation_value(data) {
         2 => image.fliph(),
         3 => image.rotate180(),
         4 => image.flipv(),
@@ -2294,6 +2491,16 @@ fn apply_exif_orientation(image: DynamicImage, data: &[u8]) -> DynamicImage {
         8 => image.rotate270(),
         _ => image,
     }
+}
+
+fn exif_orientation_value(data: &[u8]) -> u32 {
+    let Ok(exif) = ExifReader::new().read_from_container(&mut Cursor::new(data)) else {
+        return 1;
+    };
+    let Some(field) = exif.get_field(Tag::Orientation, In::PRIMARY) else {
+        return 1;
+    };
+    field.value.get_uint(0).unwrap_or(1)
 }
 
 fn resize_to_limit(
@@ -2907,6 +3114,8 @@ mod tests {
                 enabled: true,
                 engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
                 python: PathBuf::from("python"),
+                speech: ReadingRouteSpeech::Heuristic,
+                batch_size: 1,
             },
             reading_route_metadata: Some(json!({
                 "schema_version": "1.0",
@@ -2988,6 +3197,8 @@ mod tests {
                 enabled: false,
                 engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
                 python: PathBuf::from("python"),
+                speech: ReadingRouteSpeech::Heuristic,
+                batch_size: 1,
             },
             reading_route_metadata: None,
             source_metadata: None,
@@ -3048,6 +3259,8 @@ mod tests {
                 enabled: false,
                 engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
                 python: PathBuf::from("python"),
+                speech: ReadingRouteSpeech::Heuristic,
+                batch_size: 1,
             },
             reading_route_metadata: None,
             source_metadata: None,
@@ -3203,6 +3416,8 @@ mod tests {
                 enabled: false,
                 engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
                 python: PathBuf::from("python"),
+                speech: ReadingRouteSpeech::Heuristic,
+                batch_size: 1,
             },
         };
         let source = BatchSource {
