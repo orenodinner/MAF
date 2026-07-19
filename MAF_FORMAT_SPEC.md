@@ -10,11 +10,7 @@ Index形式: 非圧縮 UTF-8 JSON
 
 ## 1. 目的
 
-MAF は漫画ページを高速に表示するための単一ファイルコンテナです。1ページごとに以下3種類の画像チャンクを持ちます。
-
-- `thumbnail`: 一覧、ページジャンプ、サムネイル用
-- `preview`: 先読み、低解像度表示、通信/IO削減用
-- `full`: 本文表示用
+MAF は漫画ページを高速に表示するための単一ファイルコンテナです。1ページごとに本文表示用の `image` チャンクを1個だけ持ちます。
 
 ファイル全体は ZIP ではありません。先頭固定長ヘッダー、非圧縮 JSON Index、画像バイナリ、バックアップ JSON Index を順に配置します。
 
@@ -27,7 +23,7 @@ offset 0
 +-------------------------------+
 | Primary Index JSON            | header.index_size bytes
 +-------------------------------+
-| Image Chunks                  | thumbnail/preview/full chunks
+| Image Chunks                  | page image chunks
 +-------------------------------+
 | Backup Index JSON             | header.backup_index_size bytes
 +-------------------------------+
@@ -190,30 +186,20 @@ Example:
     "filter": "lanczos3",
     "sharpen": "light"
   },
-  "full": {
+  "image": {
     "codec": "avif",
     "quality": 38,
     "bit_depth": 8,
     "chroma": "yuv420"
-  },
-  "preview": {
-    "codec": "avif",
-    "width": 720,
-    "quality": 45
-  },
-  "thumbnail": {
-    "codec": "avif",
-    "width": 240,
-    "quality": 50
   }
 }
 ```
 
 Known preset names:
 
-- `manga_standard_resized`: full max `1440x4096`, quality `38`
-- `manga_line_art_resized`: full max `1440x4096`, quality `32`
-- `webtoon_resized`: full max `1440x8192`, quality `36`
+- `manga_standard_resized`: image max `1440x4096`, quality `38`
+- `manga_line_art_resized`: image max `1440x4096`, quality `32`
+- `webtoon_resized`: image max `1440x8192`, quality `36`
 
 This metadata is informational for readers. The actual chunk dimensions, offsets, sizes, and codecs in each page entry are authoritative.
 
@@ -225,16 +211,14 @@ Example:
 {
   "forward_pages": 3,
   "backward_pages": 1,
-  "preview_first": true,
   "max_memory_mb": 256
 }
 ```
 
 Recommended reader behavior:
 
-- Decode `preview` first for fast page display.
-- Replace with `full` when ready.
-- Use `thumbnail` for grids/scrubbers.
+- Decode `image` for visible pages.
+- Use app-side cache or generated thumbnails for grids/scrubbers when needed.
 - Treat `max_memory_mb` as a soft hint.
 
 ## 8. Page Entry Schema
@@ -261,9 +245,7 @@ Recommended reader behavior:
     "output_width": 1057,
     "output_height": 1500
   },
-  "thumbnail": {},
-  "preview": {},
-  "full": {}
+  "image": {}
 }
 ```
 
@@ -276,13 +258,11 @@ Recommended reader behavior:
 | `source_name` | string | yes | Original filename/path inside source |
 | `source` | object | yes | Original decoded image metadata |
 | `resize` | object | yes | Resize operation metadata |
-| `thumbnail` | object | yes | Thumbnail chunk metadata |
-| `preview` | object | yes | Preview chunk metadata |
-| `full` | object | yes | Full image chunk metadata |
+| `image` | object | yes | Image chunk metadata |
 
 ## 9. Chunk Metadata
 
-Each page has three chunks: `thumbnail`, `preview`, and `full`.
+Each page has one image chunk: `image`.
 
 ```json
 {
@@ -295,7 +275,7 @@ Each page has three chunks: `thumbnail`, `preview`, and `full`.
 }
 ```
 
-`full` chunks encoded as AVIF additionally include:
+`image` chunks encoded as AVIF additionally include:
 
 ```json
 {
@@ -312,8 +292,8 @@ Each page has three chunks: `thumbnail`, `preview`, and `full`.
 | `width` | number | yes | Decoded pixel width |
 | `height` | number | yes | Decoded pixel height |
 | `quality` | number | yes | Encoder quality/preset metadata |
-| `bit_depth` | number | AVIF full only | Current AVIF full image bit depth, `8` |
-| `chroma` | string | AVIF full only | `yuv420` or `yuv444` metadata |
+| `bit_depth` | number | AVIF image only | Current AVIF image bit depth, `8` |
+| `chroma` | string | AVIF image only | `yuv420` or `yuv444` metadata |
 
 Chunk bytes are standalone image files of the declared codec. To decode a chunk, read exactly `size` bytes from `offset` and pass those bytes to the matching decoder.
 
@@ -370,11 +350,7 @@ parse Index JSON
 optionally read backup_index and compare with primary Index bytes
 
 for page in index.pages:
-    choose role:
-        thumbnail for grid
-        preview for fast first paint
-        full for final display
-    chunk = page[role]
+    chunk = page.image
     verify chunk.offset + chunk.size is inside file
     read chunk.size bytes at chunk.offset
     decode according to chunk.codec
@@ -405,7 +381,7 @@ MAF can be streamed from a server if HTTP range requests are available.
 1. Request bytes `0-4095`.
 2. Parse Header.
 3. Request `index_offset..index_offset+index_size-1`.
-4. Request selected chunks by absolute byte range.
+4. Request selected page image chunks by absolute byte range.
 
 No ZIP central directory is required.
 
@@ -426,9 +402,7 @@ Reader should define these errors:
 
 For UI:
 
-- If `full` fails, fallback to `preview`.
-- If `preview` fails, fallback to `thumbnail`.
-- If all variants fail, show a page error placeholder.
+- If `image` fails, show a page error placeholder.
 
 ## 17. Security Requirements
 
@@ -455,6 +429,8 @@ For v0.1 readers:
 
 Future versions may add tiled pages, text layers, richer metadata, compressed Index variants, or optional integrity manifests.
 
+漫画ページの事前推論経路を格納する後方互換拡張は、`MAF_READING_ROUTE_PROFILE_SPEC.md` を参照してください。この拡張は Magic、Header version、`mode = resized_page`、画像チャンク配置を変更しません。
+
 ## 19. Reference Commands
 
 Create AVIF MAF:
@@ -474,4 +450,3 @@ Inspect MAF:
 ```powershell
 .\target\release\mafpack.exe inspect .\test.maf --json
 ```
-

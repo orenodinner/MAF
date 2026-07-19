@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
@@ -20,7 +21,7 @@ use ravif::{Encoder, Img, RGBA8};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
@@ -28,6 +29,9 @@ const MAGIC: &[u8] = b"MAF0.1\n\0";
 const HEADER_SIZE: usize = 4096;
 const DEFAULT_AVIF_SPEED: u8 = 10;
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "avif"];
+const MAX_INDEX_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_MAF_PAGE_CHUNK_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_MAF_UPGRADE_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(name = "mafpack")]
@@ -81,6 +85,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Pack(PackArgs),
+    Upgrade(UpgradeArgs),
     Inspect(InspectArgs),
     Gui,
 }
@@ -105,6 +110,42 @@ struct PackArgs {
     no_tiling: bool,
     #[arg(long, action = ArgAction::SetTrue)]
     validate: bool,
+    #[arg(long, action = ArgAction::SetTrue)]
+    no_validate: bool,
+    #[arg(long)]
+    quiet: bool,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long, default_value_t = DEFAULT_AVIF_SPEED, value_parser = clap::value_parser!(u8).range(1..=10))]
+    encode_speed: u8,
+    #[arg(long, value_enum, default_value_t = OutputCodec::Avif)]
+    codec: OutputCodec,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    author: Option<String>,
+    #[arg(long)]
+    language: Option<String>,
+    #[arg(long, value_enum, default_value_t = ReadingDirection::Rtl)]
+    reading_direction: ReadingDirection,
+}
+
+#[derive(Parser, Clone)]
+struct UpgradeArgs {
+    input: PathBuf,
+    output: PathBuf,
+    #[arg(long, value_enum, default_value_t = PresetName::MangaStandardResized)]
+    preset: PresetName,
+    #[arg(long)]
+    max_width: Option<u32>,
+    #[arg(long)]
+    max_height: Option<u32>,
+    #[arg(long, value_enum, default_value_t = ResizePolicy::FitMax)]
+    resize_policy: ResizePolicy,
+    #[arg(long, value_enum, default_value_t = ResizeFilter::Lanczos3)]
+    resize_filter: ResizeFilter,
+    #[arg(long, value_enum, default_value_t = Sharpen::Light)]
+    sharpen: Sharpen,
     #[arg(long, action = ArgAction::SetTrue)]
     no_validate: bool,
     #[arg(long)]
@@ -193,12 +234,8 @@ struct Preset {
     name: &'static str,
     max_width: u32,
     max_height: u32,
-    full_quality: f32,
-    full_chroma: &'static str,
-    preview_width: u32,
-    preview_quality: f32,
-    thumbnail_width: u32,
-    thumbnail_quality: f32,
+    image_quality: f32,
+    image_chroma: &'static str,
 }
 
 #[derive(Clone)]
@@ -220,6 +257,8 @@ struct EffectivePackArgs {
     author: Option<String>,
     language: Option<String>,
     reading_direction: ReadingDirection,
+    source_metadata: Option<Value>,
+    progress_log: Option<mpsc::Sender<WorkerMessage>>,
 }
 
 #[derive(Clone)]
@@ -257,9 +296,11 @@ struct Header {
 }
 
 fn main() -> Result<()> {
+    install_panic_log_hook();
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Pack(args)) => pack(to_effective_from_pack(args)?)?,
+        Some(Command::Upgrade(args)) => upgrade_maf(to_effective_from_upgrade(args)?)?,
         Some(Command::Inspect(args)) => inspect(args)?,
         Some(Command::Gui) => open_gui()?,
         None => {
@@ -291,6 +332,8 @@ fn main() -> Result<()> {
                 author: cli.author,
                 language: cli.language,
                 reading_direction: cli.reading_direction,
+                source_metadata: None,
+                progress_log: None,
             };
             pack(args)?;
         }
@@ -329,6 +372,7 @@ struct BatchSource {
 enum SourceKind {
     Archive,
     ImageFolder,
+    Maf,
 }
 
 enum WorkerMessage {
@@ -352,6 +396,7 @@ enum WorkerMessage {
         input: PathBuf,
         error: String,
     },
+    Log(String),
     Finished,
 }
 
@@ -419,9 +464,81 @@ fn open_gui() -> Result<()> {
     eframe::run_native(
         "MAF Pack GUI",
         options,
-        Box::new(|_cc| Ok(Box::<GuiApp>::default())),
+        Box::new(|cc| {
+            configure_japanese_fonts(&cc.egui_ctx);
+            Ok(Box::<GuiApp>::default())
+        }),
     )
     .map_err(|err| anyhow!("GUI failed: {err}"))
+}
+
+fn configure_japanese_fonts(ctx: &egui::Context) {
+    let Some(font_bytes) = load_japanese_font() else {
+        return;
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    let font_name = "japanese-system".to_string();
+    fonts.font_data.insert(
+        font_name.clone(),
+        Arc::new(egui::FontData::from_owned(font_bytes)),
+    );
+
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, font_name.clone());
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn load_japanese_font() -> Option<Vec<u8>> {
+    for path in [
+        r"C:\Windows\Fonts\meiryo.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+    ] {
+        if let Ok(bytes) = fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn install_panic_log_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        append_app_log(&format!("panic: {info}"));
+    }));
+}
+
+fn append_app_log(message: &str) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{timestamp}] {message}\n");
+    let log_path = app_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn app_log_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.join("mafpack.log")))
+        .unwrap_or_else(|| PathBuf::from("mafpack.log"))
 }
 
 impl eframe::App for GuiApp {
@@ -719,6 +836,9 @@ impl GuiApp {
                         self.log
                             .push(format!("失敗: {} ({})", input.display(), error));
                     }
+                    WorkerMessage::Log(line) => {
+                        self.log.push(line);
+                    }
                     WorkerMessage::Finished => {
                         finished = true;
                         self.log.push("一括変換が終了しました。".to_string());
@@ -735,7 +855,8 @@ impl GuiApp {
 }
 
 fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sender<WorkerMessage>) {
-    let sources = match collect_batch_sources(&options.root) {
+    append_app_log(&format!("batch start: root={}", options.root.display()));
+    let sources = match collect_batch_sources(&options.root, &sender) {
         Ok(sources) => sources,
         Err(error) => {
             let _ = sender.send(WorkerMessage::Failed {
@@ -754,7 +875,8 @@ fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sende
             thread::sleep(Duration::from_millis(250));
         }
 
-        if source.output.exists() && !options.overwrite {
+        if source.output.exists() && !options.overwrite && !should_try_archive_split(&source.input)
+        {
             let _ = sender.send(WorkerMessage::Skipped {
                 input: source.input,
                 reason: format!("出力先が既に存在します: {}", source.output.display()),
@@ -767,11 +889,21 @@ fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sende
             total,
             input: source.input.clone(),
         });
+        append_app_log(&format!(
+            "convert start [{}/{}]: {}",
+            index + 1,
+            total,
+            source.input.display()
+        ));
 
-        let result = convert_batch_source(&options, &source);
+        let result = convert_batch_source(&options, &source, sender.clone());
         match result {
-            Ok(()) => {
+            Ok(outputs) => {
                 if options.delete_sources {
+                    let _ = sender.send(WorkerMessage::Log(format!(
+                        "変換成功。変換元を削除中: {}",
+                        source.input.display()
+                    )));
                     if let Err(error) = delete_batch_source(&source) {
                         let _ = sender.send(WorkerMessage::Failed {
                             input: source.input.clone(),
@@ -779,13 +911,29 @@ fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sende
                         });
                         continue;
                     }
+                    let _ = sender.send(WorkerMessage::Log(format!(
+                        "変換元削除完了: {}",
+                        source.input.display()
+                    )));
+                }
+                if outputs.len() > 1 {
+                    let _ = sender.send(WorkerMessage::Log(format!(
+                        "複数巻変換完了: {} 件のMAFを作成",
+                        outputs.len()
+                    )));
                 }
                 let _ = sender.send(WorkerMessage::Done {
                     input: source.input,
-                    output: source.output,
+                    output: outputs.first().cloned().unwrap_or(source.output),
                 });
+                append_app_log(&format!("convert done: {} outputs", outputs.len()));
             }
             Err(error) => {
+                append_app_log(&format!(
+                    "convert failed: {} ({})",
+                    source.input.display(),
+                    error
+                ));
                 let _ = sender.send(WorkerMessage::Failed {
                     input: source.input,
                     error: error.to_string(),
@@ -793,24 +941,68 @@ fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sende
             }
         }
     }
+    append_app_log("batch finished");
     let _ = sender.send(WorkerMessage::Finished);
 }
 
-fn collect_batch_sources(root: &Path) -> Result<Vec<BatchSource>> {
+fn collect_batch_sources(
+    root: &Path,
+    sender: &mpsc::Sender<WorkerMessage>,
+) -> Result<Vec<BatchSource>> {
     if !root.is_dir() {
         bail!("対象フォルダが存在しません: {}", root.display());
     }
 
     let mut sources = Vec::new();
     let mut image_dirs = HashSet::new();
+    let mut scanned_files = 0usize;
+    let mut archives = 0usize;
+    let mut legacy_mafs = 0usize;
+    let _ = sender.send(WorkerMessage::Log(format!(
+        "スキャン中: {}",
+        root.display()
+    )));
 
     for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
         let path = entry.path();
         if entry.file_type().is_file() {
+            scanned_files += 1;
+            if scanned_files == 1 || scanned_files % 100 == 0 {
+                let _ = sender.send(WorkerMessage::Log(format!(
+                    "スキャン中: {} 件確認済み ({})",
+                    scanned_files,
+                    path.display()
+                )));
+            }
             let Some(extension) = lower_extension(path) else {
                 continue;
             };
-            if extension == "zip" || extension == "cbz" {
+            if extension == "maf" {
+                match maf_needs_upgrade(path) {
+                    Ok(true) => {
+                        legacy_mafs += 1;
+                        sources.push(BatchSource {
+                            input: path.to_path_buf(),
+                            output: upgraded_maf_output_path(path)?,
+                            source_kind: SourceKind::Maf,
+                        });
+                    }
+                    Ok(false) => {
+                        let _ = sender.send(WorkerMessage::Log(format!(
+                            "最新MAFをスキップ: {}",
+                            path.display()
+                        )));
+                    }
+                    Err(error) => {
+                        let _ = sender.send(WorkerMessage::Log(format!(
+                            "MAF判定をスキップ: {} ({})",
+                            path.display(),
+                            error
+                        )));
+                    }
+                }
+            } else if is_archive_extension(&extension) {
+                archives += 1;
                 sources.push(BatchSource {
                     input: path.to_path_buf(),
                     output: path.with_extension("maf"),
@@ -823,6 +1015,14 @@ fn collect_batch_sources(root: &Path) -> Result<Vec<BatchSource>> {
             }
         }
     }
+
+    let _ = sender.send(WorkerMessage::Log(format!(
+        "スキャン完了: ファイル {} 件、アーカイブ {} 件、旧MAF {} 件、画像フォルダ候補 {} 件",
+        scanned_files,
+        archives,
+        legacy_mafs,
+        image_dirs.len()
+    )));
 
     for dir in image_dirs {
         sources.push(BatchSource {
@@ -854,7 +1054,35 @@ fn image_folder_output_path(dir: &Path) -> Result<PathBuf> {
         .join(output_name))
 }
 
-fn convert_batch_source(options: &BatchOptions, source: &BatchSource) -> Result<()> {
+fn upgraded_maf_output_path(path: &Path) -> Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("MAFファイル名を取得できません: {}", path.display()))?;
+    Ok(path.with_file_name(format!("{stem}.updated.maf")))
+}
+
+fn convert_batch_source(
+    options: &BatchOptions,
+    source: &BatchSource,
+    sender: mpsc::Sender<WorkerMessage>,
+) -> Result<Vec<PathBuf>> {
+    if matches!(source.source_kind, SourceKind::Maf) {
+        if source.output.exists() && options.overwrite {
+            fs::remove_file(&source.output)
+                .with_context(|| format!("既存MAFを削除できません: {}", source.output.display()))?;
+        }
+        let mut args = args_for_group(options, &source.input, &source.output, sender.clone());
+        args.source_metadata = Some(read_maf_index(&source.input)?["metadata"].clone());
+        upgrade_maf(args)?;
+        return Ok(vec![source.output.clone()]);
+    }
+
+    if matches!(source.source_kind, SourceKind::Archive) && should_try_archive_split(&source.input)
+    {
+        return convert_archive_source(options, source, sender);
+    }
+
     if source.output.exists() && options.overwrite {
         fs::remove_file(&source.output)
             .with_context(|| format!("既存MAFを削除できません: {}", source.output.display()))?;
@@ -878,16 +1106,364 @@ fn convert_batch_source(options: &BatchOptions, source: &BatchSource) -> Result<
         author: options.author.clone(),
         language: options.language.clone(),
         reading_direction: options.reading_direction,
-    })
+        source_metadata: None,
+        progress_log: Some(sender),
+    })?;
+    Ok(vec![source.output.clone()])
+}
+
+fn convert_archive_source(
+    options: &BatchOptions,
+    source: &BatchSource,
+    sender: mpsc::Sender<WorkerMessage>,
+) -> Result<Vec<PathBuf>> {
+    let archive = fs::canonicalize(&source.input)
+        .with_context(|| format!("アーカイブが見つかりません: {}", source.input.display()))?;
+    let _ = sender.send(WorkerMessage::Log(format!(
+        "複数巻判定のため一時展開中: {}",
+        archive.display()
+    )));
+    let extracted = extract_archive_with_7z(&archive)?;
+    let groups = discover_volume_groups(extracted.path())?;
+    if groups.len() <= 1 {
+        let input_dir = groups
+            .first()
+            .map(|group| group.input.clone())
+            .unwrap_or_else(|| extracted.path().to_path_buf());
+        let _ = sender.send(WorkerMessage::Log(format!(
+            "巻分割なし: 1冊として変換します ({})",
+            input_dir.display()
+        )));
+        if source.output.exists() && options.overwrite {
+            fs::remove_file(&source.output)
+                .with_context(|| format!("既存MAFを削除できません: {}", source.output.display()))?;
+        } else if source.output.exists() {
+            bail!("出力先が既に存在します: {}", source.output.display());
+        }
+        pack(args_for_group(
+            options,
+            &input_dir,
+            &source.output,
+            sender.clone(),
+        ))?;
+        return Ok(vec![source.output.clone()]);
+    }
+
+    let mut outputs = Vec::new();
+    let archive_stem = archive
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("book");
+    let output_dir = archive
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(sanitize_file_stem(archive_stem));
+    fs::create_dir_all(&output_dir)
+        .with_context(|| format!("出力フォルダを作成できません: {}", output_dir.display()))?;
+    let _ = sender.send(WorkerMessage::Log(format!(
+        "複数巻を検出: {} 巻。出力先: {}",
+        groups.len(),
+        output_dir.display()
+    )));
+
+    for group in groups {
+        let output = unique_volume_output_path(&output_dir, archive_stem, &group.label);
+        if output.exists() && !options.overwrite {
+            let _ = sender.send(WorkerMessage::Log(format!(
+                "巻をスキップ: 出力先が既に存在します: {}",
+                output.display()
+            )));
+            continue;
+        }
+        if output.exists() {
+            fs::remove_file(&output)
+                .with_context(|| format!("既存MAFを削除できません: {}", output.display()))?;
+        }
+        let _ = sender.send(WorkerMessage::Log(format!(
+            "巻を変換中: {} -> {}",
+            group.input.display(),
+            output.display()
+        )));
+        pack(args_for_group(
+            options,
+            &group.input,
+            &output,
+            sender.clone(),
+        ))?;
+        outputs.push(output);
+    }
+
+    if outputs.is_empty() {
+        bail!("変換できる巻がありませんでした: {}", archive.display());
+    }
+    Ok(outputs)
+}
+
+fn args_for_group(
+    options: &BatchOptions,
+    input: &Path,
+    output: &Path,
+    sender: mpsc::Sender<WorkerMessage>,
+) -> EffectivePackArgs {
+    EffectivePackArgs {
+        input: input.to_path_buf(),
+        output: output.to_path_buf(),
+        preset_name: options.preset_name,
+        max_width: options.max_width,
+        max_height: options.max_height,
+        resize_policy: options.resize_policy,
+        resize_filter: options.resize_filter,
+        sharpen: options.sharpen,
+        validate: options.validate,
+        quiet: true,
+        threads: None,
+        encode_speed: options.encode_speed,
+        codec: options.codec,
+        title: options.title.clone(),
+        author: options.author.clone(),
+        language: options.language.clone(),
+        reading_direction: options.reading_direction,
+        source_metadata: None,
+        progress_log: Some(sender),
+    }
+}
+
+#[derive(Clone)]
+struct VolumeGroup {
+    input: PathBuf,
+    label: String,
+}
+
+fn extract_archive_with_7z(archive: &Path) -> Result<TempDir> {
+    let seven_zip = find_7z_exe().ok_or_else(|| {
+        anyhow!("RAR/CBRまたは複数巻アーカイブの処理には7-Zipが必要です。7z.exeが見つかりません。")
+    })?;
+    let temp = tempfile::tempdir()?;
+    let status = ProcessCommand::new(&seven_zip)
+        .arg("x")
+        .arg("-y")
+        .arg(format!("-o{}", temp.path().display()))
+        .arg(archive)
+        .status()
+        .with_context(|| format!("7-Zipを起動できません: {}", seven_zip.display()))?;
+    if !status.success() {
+        bail!("7-Zip展開に失敗しました: {}", archive.display());
+    }
+    Ok(temp)
+}
+
+fn find_7z_exe() -> Option<PathBuf> {
+    for path in [
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+        "7z.exe",
+        "7za.exe",
+        "7zr.exe",
+    ] {
+        let candidate = PathBuf::from(path);
+        if candidate.is_absolute() && candidate.exists() {
+            return Some(candidate);
+        }
+        if !candidate.is_absolute()
+            && ProcessCommand::new(&candidate)
+                .arg("i")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_volume_groups(root: &Path) -> Result<Vec<VolumeGroup>> {
+    let mut groups: HashMap<PathBuf, usize> = HashMap::new();
+    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(extension) = lower_extension(path) else {
+            continue;
+        };
+        if !IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+            continue;
+        }
+        let group_dir = choose_volume_group_dir(root, path);
+        *groups.entry(group_dir).or_insert(0) += 1;
+    }
+
+    let mut result: Vec<VolumeGroup> = groups
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(input, _)| {
+            let label = volume_label_for_path(root, &input);
+            VolumeGroup { input, label }
+        })
+        .collect();
+    result.sort_by(|a, b| natord::compare(&a.label.to_lowercase(), &b.label.to_lowercase()));
+    if result.is_empty() {
+        bail!("展開後に画像ファイルが見つかりませんでした。");
+    }
+    Ok(result)
+}
+
+fn choose_volume_group_dir(root: &Path, image_path: &Path) -> PathBuf {
+    let parent = image_path.parent().unwrap_or(root);
+    let ancestors: Vec<&Path> = parent
+        .ancestors()
+        .take_while(|path| *path != root)
+        .collect();
+    for dir in ancestors {
+        if let Some(name) = dir.file_name().and_then(|value| value.to_str()) {
+            if detect_single_volume_number(name).is_some() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    parent.to_path_buf()
+}
+
+fn volume_label_for_path(root: &Path, group_dir: &Path) -> String {
+    for component in group_dir
+        .strip_prefix(root)
+        .unwrap_or(group_dir)
+        .components()
+        .rev()
+    {
+        let name = component.as_os_str().to_string_lossy();
+        if let Some(number) = detect_single_volume_number(&name) {
+            return format!("v{:02}", number);
+        }
+    }
+    sanitize_file_stem(
+        group_dir
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("volume"),
+    )
+}
+
+fn detect_single_volume_number(name: &str) -> Option<u32> {
+    let normalized = normalize_digits(name);
+    let lower = normalized.to_ascii_lowercase();
+    let runs = digit_runs(&normalized);
+    if runs.is_empty() {
+        return None;
+    }
+    if lower.contains('-') && runs.len() >= 2 {
+        return None;
+    }
+    if lower.contains("vol")
+        || lower.contains('v')
+        || normalized.contains('巻')
+        || normalized.contains('第')
+        || runs.len() == 1
+    {
+        return runs.first().and_then(|value| value.parse::<u32>().ok());
+    }
+    None
+}
+
+fn normalize_digits(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '０' => '0',
+            '１' => '1',
+            '２' => '2',
+            '３' => '3',
+            '４' => '4',
+            '５' => '5',
+            '６' => '6',
+            '７' => '7',
+            '８' => '8',
+            '９' => '9',
+            _ => ch,
+        })
+        .collect()
+}
+
+fn digit_runs(value: &str) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut current = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    runs
+}
+
+fn unique_volume_output_path(output_dir: &Path, archive_stem: &str, label: &str) -> PathBuf {
+    let clean_label = sanitize_file_stem(label);
+    let clean_stem = sanitize_file_stem(archive_stem);
+    if output_dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|name| sanitize_file_stem(name) == clean_stem)
+    {
+        output_dir.join(format!("{clean_label}.maf"))
+    } else {
+        output_dir.join(format!("{clean_stem} {clean_label}.maf"))
+    }
+}
+
+fn sanitize_file_stem(value: &str) -> String {
+    let mut result = String::new();
+    for ch in value.chars() {
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            result.push('_');
+        } else {
+            result.push(ch);
+        }
+    }
+    let trimmed = result.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "volume".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn delete_batch_source(source: &BatchSource) -> Result<()> {
     match source.source_kind {
-        SourceKind::Archive => fs::remove_file(&source.input)
+        SourceKind::Archive | SourceKind::Maf => fs::remove_file(&source.input)
             .with_context(|| format!("ファイルを削除できません: {}", source.input.display())),
-        SourceKind::ImageFolder => fs::remove_dir_all(&source.input)
-            .with_context(|| format!("フォルダを削除できません: {}", source.input.display())),
+        SourceKind::ImageFolder => delete_supported_images_in_folder(&source.input),
     }
+}
+
+fn delete_supported_images_in_folder(folder: &Path) -> Result<()> {
+    let mut deleted = 0usize;
+    for entry in WalkDir::new(folder).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(extension) = lower_extension(path) else {
+            continue;
+        };
+        if !IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+            continue;
+        }
+        fs::remove_file(path)
+            .with_context(|| format!("画像ファイルを削除できません: {}", path.display()))?;
+        deleted += 1;
+    }
+    if deleted == 0 {
+        bail!(
+            "削除対象の画像ファイルが見つかりません: {}",
+            folder.display()
+        );
+    }
+    Ok(())
 }
 
 fn preset_label(value: PresetName) -> &'static str {
@@ -968,6 +1544,33 @@ fn to_effective_from_pack(args: PackArgs) -> Result<EffectivePackArgs> {
         author: args.author,
         language: args.language,
         reading_direction: args.reading_direction,
+        source_metadata: None,
+        progress_log: None,
+    })
+}
+
+fn to_effective_from_upgrade(args: UpgradeArgs) -> Result<EffectivePackArgs> {
+    let preset_data = preset(args.preset);
+    Ok(EffectivePackArgs {
+        input: args.input.clone(),
+        output: args.output,
+        preset_name: args.preset,
+        max_width: args.max_width.unwrap_or(preset_data.max_width),
+        max_height: args.max_height.unwrap_or(preset_data.max_height),
+        resize_policy: args.resize_policy,
+        resize_filter: args.resize_filter,
+        sharpen: args.sharpen,
+        validate: !args.no_validate,
+        quiet: args.quiet,
+        threads: args.threads,
+        encode_speed: args.encode_speed,
+        codec: args.codec,
+        title: args.title,
+        author: args.author,
+        language: args.language,
+        reading_direction: args.reading_direction,
+        source_metadata: Some(read_maf_index(&args.input)?["metadata"].clone()),
+        progress_log: None,
     })
 }
 
@@ -977,72 +1580,109 @@ fn preset(name: PresetName) -> Preset {
             name: "manga_standard_resized",
             max_width: 1440,
             max_height: 4096,
-            full_quality: 38.0,
-            full_chroma: "yuv420",
-            preview_width: 720,
-            preview_quality: 45.0,
-            thumbnail_width: 240,
-            thumbnail_quality: 50.0,
+            image_quality: 38.0,
+            image_chroma: "yuv420",
         },
         PresetName::MangaLineArtResized => Preset {
             name: "manga_line_art_resized",
             max_width: 1440,
             max_height: 4096,
-            full_quality: 32.0,
-            full_chroma: "yuv444",
-            preview_width: 720,
-            preview_quality: 42.0,
-            thumbnail_width: 240,
-            thumbnail_quality: 50.0,
+            image_quality: 32.0,
+            image_chroma: "yuv444",
         },
         PresetName::WebtoonResized => Preset {
             name: "webtoon_resized",
             max_width: 1440,
             max_height: 8192,
-            full_quality: 36.0,
-            full_chroma: "yuv420",
-            preview_width: 720,
-            preview_quality: 45.0,
-            thumbnail_width: 240,
-            thumbnail_quality: 52.0,
+            image_quality: 36.0,
+            image_chroma: "yuv420",
         },
     }
 }
 
-fn pack(args: EffectivePackArgs) -> Result<()> {
-    if let Some(threads) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global()
-            .context("failed to configure rayon thread pool")?;
-    }
+fn upgrade_maf(args: EffectivePackArgs) -> Result<()> {
+    send_pack_log(
+        &args,
+        format!("旧MAFを読み込み中: {}", args.input.display()),
+    );
+    let pages = read_maf_pages(&args.input)?;
+    send_pack_log(
+        &args,
+        format!("旧MAF読み込み完了: {} ページを抽出", pages.len()),
+    );
+    pack_pages(args, pages)
+}
 
+fn pack(args: EffectivePackArgs) -> Result<()> {
     let input = fs::canonicalize(&args.input).with_context(|| {
         format!(
             "input does not exist or is not readable: {}",
             args.input.display()
         )
     })?;
-    let output = args.output.clone();
+    send_pack_log(&args, format!("入力を読み込み中: {}", input.display()));
     let pages = read_input_pages(&input)?;
+    send_pack_log(
+        &args,
+        format!("入力読み込み完了: {} ページを検出", pages.len()),
+    );
+    pack_pages(args, pages)
+}
+
+fn pack_pages(args: EffectivePackArgs, pages: Vec<PageInput>) -> Result<()> {
+    let input = fs::canonicalize(&args.input).unwrap_or_else(|_| args.input.clone());
+    let output = args.output.clone();
     let preset_data = preset(args.preset_name);
     let total = pages.len();
+    let worker_threads = worker_threads_for(&args, total);
+    let worker_stack_size = 16 * 1024 * 1024;
+    send_pack_log(
+        &args,
+        format!(
+            "エンコード開始: {} ページ / codec={} / preset={} / threads={} / stack={}MiB",
+            total,
+            codec_name(args.codec),
+            preset_data.name,
+            worker_threads,
+            worker_stack_size / 1024 / 1024
+        ),
+    );
 
-    let encoded_results: Vec<Result<EncodedPage>> = pages
-        .par_iter()
-        .enumerate()
-        .map(|(index, page_input)| {
-            if !args.quiet {
-                eprintln!("[{}/{}] {}", index + 1, total, page_input.name);
-            }
-            encode_page(page_input, index, &args, &preset_data)
-                .with_context(|| format!("failed to encode {}", page_input.name))
-        })
-        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .stack_size(worker_stack_size)
+        .build()
+        .context("failed to configure rayon thread pool")?;
+
+    let encoded_results: Vec<Result<EncodedPage>> = pool.install(|| {
+        pages
+            .par_iter()
+            .enumerate()
+            .map(|(index, page_input)| {
+                if !args.quiet {
+                    eprintln!("[{}/{}] {}", index + 1, total, page_input.name);
+                }
+                send_pack_log(
+                    &args,
+                    format!(
+                        "[{}/{}] ページ処理中: {}",
+                        index + 1,
+                        total,
+                        page_input.name
+                    ),
+                );
+                encode_page(page_input, index, &args, &preset_data)
+                    .with_context(|| format!("failed to encode {}", page_input.name))
+            })
+            .collect()
+    });
     let encoded_pages: Vec<EncodedPage> = encoded_results.into_iter().collect::<Result<_>>()?;
+    send_pack_log(&args, "全ページのエンコード完了".to_string());
 
+    send_pack_log(&args, "Indexを作成中".to_string());
     let (header, index_data, backup_index_data) =
         assign_offsets_and_indexes(&args, &preset_data, &input, &encoded_pages)?;
+    send_pack_log(&args, format!("MAFを書き込み中: {}", output.display()));
     write_maf(
         &output,
         &header,
@@ -1051,6 +1691,7 @@ fn pack(args: EffectivePackArgs) -> Result<()> {
         &encoded_pages,
     )?;
     if args.validate {
+        send_pack_log(&args, "出力ファイルを検証中".to_string());
         validate_maf(&output)?;
     }
     if !args.quiet {
@@ -1062,7 +1703,40 @@ fn pack(args: EffectivePackArgs) -> Result<()> {
             encoded_pages.len()
         );
     }
+    let size_mb = fs::metadata(&output)?.len() as f64 / (1024.0 * 1024.0);
+    send_pack_log(
+        &args,
+        format!(
+            "変換完了: {} ({:.2} MiB, {} pages)",
+            output.display(),
+            size_mb,
+            encoded_pages.len()
+        ),
+    );
     Ok(())
+}
+
+fn worker_threads_for(args: &EffectivePackArgs, page_count: usize) -> usize {
+    if let Some(threads) = args.threads {
+        return threads.max(1);
+    }
+    let available = thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(4)
+        .max(1);
+    let codec_cap = match args.codec {
+        OutputCodec::Avif => 4,
+        OutputCodec::Webp | OutputCodec::Jpeg | OutputCodec::Png => 8,
+    };
+    let page_cap = page_count.max(1);
+    available.min(codec_cap).min(page_cap).max(1)
+}
+
+fn send_pack_log(args: &EffectivePackArgs, message: String) {
+    append_app_log(&message);
+    if let Some(sender) = &args.progress_log {
+        let _ = sender.send(WorkerMessage::Log(message));
+    }
 }
 
 fn read_input_pages(input: &Path) -> Result<Vec<PageInput>> {
@@ -1089,8 +1763,11 @@ fn read_input_pages(input: &Path) -> Result<Vec<PageInput>> {
         }
     } else if input.is_file() {
         let ext = lower_extension(input).unwrap_or_default();
+        if ext == "maf" {
+            return read_maf_pages(input);
+        }
         if ext != "zip" && ext != "cbz" {
-            bail!("Input must be an image folder, .zip, or .cbz file.");
+            bail!("Input must be an image folder, .zip, .cbz, .rar, or .cbr file.");
         }
         let file = File::open(input)?;
         let mut archive = ZipArchive::new(file)?;
@@ -1111,7 +1788,7 @@ fn read_input_pages(input: &Path) -> Result<Vec<PageInput>> {
             pages.push(PageInput { name, suffix, data });
         }
     } else {
-        bail!("Input must be an image folder, .zip, or .cbz file.");
+        bail!("Input must be an image folder, .zip, .cbz, .rar, or .cbr file.");
     }
     pages.sort_by(|a, b| natord::compare(&a.name.to_lowercase(), &b.name.to_lowercase()));
     if pages.is_empty() {
@@ -1120,10 +1797,138 @@ fn read_input_pages(input: &Path) -> Result<Vec<PageInput>> {
     Ok(pages)
 }
 
+fn read_maf_pages(input: &Path) -> Result<Vec<PageInput>> {
+    let header = read_maf_header(input)?;
+    let index = read_maf_index(input)?;
+    let page_values = index["pages"]
+        .as_array()
+        .ok_or_else(|| anyhow!("index pages is not an array"))?;
+    let mut file = File::open(input)?;
+    let file_size = file.metadata()?.len();
+    let mut total_chunk_bytes = 0_u64;
+    for (i, page) in page_values.iter().enumerate() {
+        let (role, chunk) = select_maf_page_chunk(page)
+            .ok_or_else(|| anyhow!("ページに使用可能な画像チャンクがありません: {}", i + 1))?;
+        let size = chunk["size"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("missing size: page {} {}", i + 1, role))?;
+        if size > MAX_MAF_PAGE_CHUNK_SIZE {
+            bail!(
+                "MAFページチャンクが大きすぎます: page {} {} size={} bytes",
+                i + 1,
+                role,
+                size
+            );
+        }
+        total_chunk_bytes = total_chunk_bytes
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("MAFページチャンク合計サイズがオーバーフローしました"))?;
+        if total_chunk_bytes > MAX_MAF_UPGRADE_INPUT_BYTES {
+            bail!(
+                "MAFアップグレード入力が大きすぎます: {} bytes。分割して変換してください。",
+                total_chunk_bytes
+            );
+        }
+    }
+    let mut pages = Vec::with_capacity(page_values.len());
+
+    for (i, page) in page_values.iter().enumerate() {
+        let (role, chunk) = select_maf_page_chunk(page)
+            .ok_or_else(|| anyhow!("ページに使用可能な画像チャンクがありません: {}", i + 1))?;
+        let offset = chunk["offset"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("missing offset: page {} {}", i + 1, role))?;
+        let size = chunk["size"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("missing size: page {} {}", i + 1, role))?;
+        if offset.checked_add(size).is_none_or(|end| end > file_size) {
+            bail!("Chunk range is outside file: page {} {}", i + 1, role);
+        }
+        let mut data = vec![0_u8; size as usize];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut data)?;
+        let source_name = page["source_name"]
+            .as_str()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| format!("p{:04}.{}", i + 1, maf_chunk_suffix(chunk)));
+        pages.push(PageInput {
+            name: source_name,
+            suffix: maf_chunk_suffix(chunk),
+            data,
+        });
+    }
+
+    if header.page_count != pages.len() {
+        bail!(
+            "MAF page count mismatch: header={} index={}",
+            header.page_count,
+            pages.len()
+        );
+    }
+    if pages.is_empty() {
+        bail!("MAF内にページがありません: {}", input.display());
+    }
+    Ok(pages)
+}
+
+fn select_maf_page_chunk(page: &Value) -> Option<(&'static str, &Value)> {
+    for role in ["full", "image", "preview", "thumbnail"] {
+        let chunk = &page[role];
+        if chunk.is_object() && chunk["offset"].is_number() && chunk["size"].is_number() {
+            return Some((role, chunk));
+        }
+    }
+    None
+}
+
+fn maf_chunk_suffix(chunk: &Value) -> String {
+    chunk["codec"]
+        .as_str()
+        .map(|codec| match codec {
+            "jpeg" => "jpg",
+            other => other,
+        })
+        .unwrap_or("img")
+        .to_string()
+}
+
+fn maf_needs_upgrade(path: &Path) -> Result<bool> {
+    let index = read_maf_index(path)?;
+    let pages = index["pages"]
+        .as_array()
+        .ok_or_else(|| anyhow!("index pages is not an array"))?;
+    Ok(pages.iter().any(|page| {
+        !page["image"].is_object()
+            || page["full"].is_object()
+            || page["preview"].is_object()
+            || page["thumbnail"].is_object()
+    }))
+}
+
 fn lower_extension(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|v| v.to_str())
         .map(|v| v.to_ascii_lowercase())
+}
+
+fn is_archive_extension(extension: &str) -> bool {
+    matches!(extension, "zip" | "cbz" | "rar" | "cbr")
+}
+
+fn should_try_archive_split(path: &Path) -> bool {
+    let extension = lower_extension(path).unwrap_or_default();
+    matches!(extension.as_str(), "rar" | "cbr") || archive_name_has_volume_range(path)
+}
+
+fn archive_name_has_volume_range(path: &Path) -> bool {
+    let Some(name) = path.file_stem().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let normalized = normalize_digits(name);
+    let lower = normalized.to_ascii_lowercase();
+    (lower.contains("vol") || lower.contains('v'))
+        && lower.contains('-')
+        && digit_runs(&normalized).len() >= 2
 }
 
 fn encode_page(
@@ -1157,62 +1962,23 @@ fn encode_page(
         image = apply_sharpen(image, args.sharpen);
     }
 
-    let (mut preview_image, preview_resized) =
-        resize_by_width_no_upscale(&image, preset_data.preview_width, args.resize_filter);
-    if preview_resized {
-        preview_image = apply_sharpen(preview_image, args.sharpen);
-    }
-    let (mut thumbnail_image, thumbnail_resized) =
-        resize_by_width_no_upscale(&image, preset_data.thumbnail_width, args.resize_filter);
-    if thumbnail_resized {
-        thumbnail_image = apply_sharpen(thumbnail_image, args.sharpen);
-    }
-
-    let variants = vec![
-        EncodedVariant {
-            role: "thumbnail",
-            data: encode_image(
-                &thumbnail_image,
-                preset_data.thumbnail_quality,
-                args.codec,
-                args.encode_speed,
-            )?,
-            width: thumbnail_image.width(),
-            height: thumbnail_image.height(),
-            quality: preset_data.thumbnail_quality,
-            chroma: None,
+    let variants = vec![EncodedVariant {
+        role: "image",
+        data: encode_image(
+            &image,
+            preset_data.image_quality,
+            args.codec,
+            args.encode_speed,
+        )?,
+        width: image.width(),
+        height: image.height(),
+        quality: preset_data.image_quality,
+        chroma: if args.codec == OutputCodec::Avif {
+            Some(preset_data.image_chroma)
+        } else {
+            None
         },
-        EncodedVariant {
-            role: "preview",
-            data: encode_image(
-                &preview_image,
-                preset_data.preview_quality,
-                args.codec,
-                args.encode_speed,
-            )?,
-            width: preview_image.width(),
-            height: preview_image.height(),
-            quality: preset_data.preview_quality,
-            chroma: None,
-        },
-        EncodedVariant {
-            role: "full",
-            data: encode_image(
-                &image,
-                preset_data.full_quality,
-                args.codec,
-                args.encode_speed,
-            )?,
-            width: image.width(),
-            height: image.height(),
-            quality: preset_data.full_quality,
-            chroma: if args.codec == OutputCodec::Avif {
-                Some(preset_data.full_chroma)
-            } else {
-                None
-            },
-        },
-    ];
+    }];
 
     let mut page = json!({
         "id": format!("p{:04}", index + 1),
@@ -1246,9 +2012,9 @@ fn encode_page(
             "height": variant.height,
             "quality": variant.quality.round() as u32,
         });
-        if variant.role == "full" && args.codec == OutputCodec::Avif {
+        if variant.role == "image" && args.codec == OutputCodec::Avif {
             entry["bit_depth"] = json!(8);
-            entry["chroma"] = json!(variant.chroma.unwrap_or(preset_data.full_chroma));
+            entry["chroma"] = json!(variant.chroma.unwrap_or(preset_data.image_chroma));
         }
         page[variant.role] = entry;
     }
@@ -1306,22 +2072,6 @@ fn resize_to_limit(
     (
         ((width as f64 * scale).floor() as u32).max(1),
         ((height as f64 * scale).floor() as u32).max(1),
-        true,
-    )
-}
-
-fn resize_by_width_no_upscale(
-    image: &RgbImage,
-    target_width: u32,
-    resize_filter: ResizeFilter,
-) -> (RgbImage, bool) {
-    if image.width() <= target_width {
-        return (image.clone(), false);
-    }
-    let scale = target_width as f64 / image.width() as f64;
-    let target_height = ((image.height() as f64 * scale).floor() as u32).max(1);
-    (
-        imageops::resize(image, target_width, target_height, filter(resize_filter)),
         true,
     )
 }
@@ -1435,27 +2185,16 @@ fn build_index(
                 "filter": args.resize_filter,
                 "sharpen": args.sharpen,
             },
-            "full": {
+            "image": {
                 "codec": codec_name(args.codec),
-                "quality": preset_data.full_quality.round() as u32,
+                "quality": preset_data.image_quality.round() as u32,
                 "bit_depth": if args.codec == OutputCodec::Avif { json!(8) } else { Value::Null },
-                "chroma": if args.codec == OutputCodec::Avif { json!(preset_data.full_chroma) } else { Value::Null },
-            },
-            "preview": {
-                "codec": codec_name(args.codec),
-                "width": preset_data.preview_width,
-                "quality": preset_data.preview_quality.round() as u32,
-            },
-            "thumbnail": {
-                "codec": codec_name(args.codec),
-                "width": preset_data.thumbnail_width,
-                "quality": preset_data.thumbnail_quality.round() as u32,
+                "chroma": if args.codec == OutputCodec::Avif { json!(preset_data.image_chroma) } else { Value::Null },
             }
         },
         "prefetch": {
             "forward_pages": 3,
             "backward_pages": 1,
-            "preview_first": true,
             "max_memory_mb": 256,
         },
         "pages": pages,
@@ -1467,10 +2206,26 @@ fn build_metadata(args: &EffectivePackArgs, input: &Path) -> Value {
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("Untitled");
+    let source_metadata = args.source_metadata.as_ref();
+    let title = args
+        .title
+        .as_deref()
+        .or_else(|| source_metadata.and_then(|metadata| metadata["title"].as_str()))
+        .unwrap_or(fallback_title);
+    let author = args.author.clone().or_else(|| {
+        source_metadata
+            .and_then(|metadata| metadata["author"].as_str())
+            .map(str::to_string)
+    });
+    let language = args.language.clone().or_else(|| {
+        source_metadata
+            .and_then(|metadata| metadata["language"].as_str())
+            .map(str::to_string)
+    });
     json!({
-        "title": args.title.as_deref().unwrap_or(fallback_title),
-        "author": args.author,
-        "language": args.language,
+        "title": title,
+        "author": author,
+        "language": language,
         "reading_direction": args.reading_direction,
         "generator": {
             "name": "mafpack-rs",
@@ -1575,14 +2330,66 @@ fn read_maf_header(path: &Path) -> Result<Header> {
     let mut len = [0_u8; 4];
     file.read_exact(&mut len)?;
     let size = u32::from_le_bytes(len) as usize;
+    let capacity = HEADER_SIZE - MAGIC.len() - 4;
+    if size > capacity {
+        bail!("MAF header JSON is too large: {} bytes", size);
+    }
     let mut payload = vec![0_u8; size];
     file.read_exact(&mut payload)?;
-    Ok(serde_json::from_slice(&payload)?)
+    let header: Header = serde_json::from_slice(&payload)?;
+    if header.header_size != HEADER_SIZE {
+        bail!("Unsupported MAF header size: {}", header.header_size);
+    }
+    if header.index_size > MAX_INDEX_SIZE {
+        bail!(
+            "MAF index is too large: {} bytes (max {} bytes)",
+            header.index_size,
+            MAX_INDEX_SIZE
+        );
+    }
+    if header.backup_index_size > MAX_INDEX_SIZE {
+        bail!(
+            "MAF backup index is too large: {} bytes (max {} bytes)",
+            header.backup_index_size,
+            MAX_INDEX_SIZE
+        );
+    }
+    Ok(header)
+}
+
+fn read_maf_index(path: &Path) -> Result<Value> {
+    let header = read_maf_header(path)?;
+    let mut file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let index_end = header
+        .index_offset
+        .checked_add(header.index_size)
+        .ok_or_else(|| anyhow!("MAF index range overflow"))?;
+    if index_end > file_size {
+        bail!(
+            "MAF index range is outside file: offset={} size={} file_size={}",
+            header.index_offset,
+            header.index_size,
+            file_size
+        );
+    }
+    file.seek(SeekFrom::Start(header.index_offset))?;
+    let mut index_data = vec![0_u8; header.index_size as usize];
+    file.read_exact(&mut index_data)?;
+    Ok(serde_json::from_slice(&index_data)?)
 }
 
 fn validate_maf(path: &Path) -> Result<()> {
     let header = read_maf_header(path)?;
     let mut file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let index_end = header
+        .index_offset
+        .checked_add(header.index_size)
+        .ok_or_else(|| anyhow!("MAF index range overflow"))?;
+    if index_end > file_size {
+        bail!("Index range is outside file.");
+    }
     file.seek(SeekFrom::Start(header.index_offset))?;
     let mut index_data = vec![0_u8; header.index_size as usize];
     file.read_exact(&mut index_data)?;
@@ -1591,25 +2398,30 @@ fn validate_maf(path: &Path) -> Result<()> {
         .as_array()
         .ok_or_else(|| anyhow!("index pages is not an array"))?;
     for page in pages {
-        for role in ["thumbnail", "preview", "full"] {
-            let chunk = &page[role];
-            let offset = chunk["offset"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("missing offset"))?;
-            let size = chunk["size"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("missing size"))? as usize;
-            let file_size = file.metadata()?.len();
-            if offset
-                .checked_add(size as u64)
-                .is_none_or(|end| end > file_size)
-            {
-                bail!("Chunk range is outside file: {} {}", page["id"], role);
-            }
-            file.seek(SeekFrom::Start(offset))?;
-            let mut data = vec![0_u8; size];
-            file.read_exact(&mut data)?;
+        let role = "image";
+        let chunk = &page[role];
+        let offset = chunk["offset"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("missing offset"))?;
+        let size = chunk["size"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("missing size"))? as usize;
+        if offset
+            .checked_add(size as u64)
+            .is_none_or(|end| end > file_size)
+        {
+            bail!("Chunk range is outside file: {} {}", page["id"], role);
         }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut data = vec![0_u8; size];
+        file.read_exact(&mut data)?;
+    }
+    let backup_end = header
+        .backup_index_offset
+        .checked_add(header.backup_index_size)
+        .ok_or_else(|| anyhow!("Backup index range overflow"))?;
+    if backup_end > file_size {
+        bail!("Backup index range is outside file.");
     }
     file.seek(SeekFrom::Start(header.backup_index_offset))?;
     let mut backup = vec![0_u8; header.backup_index_size as usize];
@@ -1647,8 +2459,8 @@ fn inspect(args: InspectArgs) -> Result<()> {
             println!(
                 "{} {}x{} source={}x{} resized={}",
                 page["id"].as_str().unwrap_or("unknown"),
-                page["full"]["width"].as_u64().unwrap_or(0),
-                page["full"]["height"].as_u64().unwrap_or(0),
+                page["image"]["width"].as_u64().unwrap_or(0),
+                page["image"]["height"].as_u64().unwrap_or(0),
                 page["source"]["width"].as_u64().unwrap_or(0),
                 page["source"]["height"].as_u64().unwrap_or(0),
                 page["resize"]["applied"].as_bool().unwrap_or(false),
@@ -1724,6 +2536,8 @@ mod tests {
             author: None,
             language: Some("ja".to_string()),
             reading_direction: ReadingDirection::Rtl,
+            source_metadata: None,
+            progress_log: None,
         };
         pack(args)?;
         validate_maf(&maf_path)?;
@@ -1739,9 +2553,214 @@ mod tests {
         assert_eq!(index["metadata"]["language"], "ja");
         assert_eq!(index["metadata"]["reading_direction"], "rtl");
         assert_eq!(index["pages"][0]["source_name"], "page1.png");
-        assert_eq!(index["pages"][0]["full"]["width"], 160);
-        assert_eq!(index["pages"][1]["full"]["width"], 80);
+        assert_eq!(index["pages"][0]["image"]["width"], 160);
+        assert_eq!(index["pages"][1]["image"]["width"], 80);
+        assert!(index["pages"][0]["thumbnail"].is_null());
+        assert!(index["pages"][0]["preview"].is_null());
+        assert!(index["pages"][0]["full"].is_null());
         assert_eq!(index["pages"][1]["resize"]["applied"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_maf_is_upgraded_to_single_image_chunk() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let legacy_path = temp.path().join("legacy.maf");
+        let upgraded_path = temp.path().join("legacy.updated.maf");
+        let image = RgbImage::from_pixel(64, 96, Rgb([20, 40, 60]));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image).write_to(&mut cursor, ImageFormat::Png)?;
+        let png_data = cursor.into_inner();
+
+        let legacy_args = EffectivePackArgs {
+            input: legacy_path.clone(),
+            output: legacy_path.clone(),
+            preset_name: PresetName::MangaStandardResized,
+            max_width: 160,
+            max_height: 400,
+            resize_policy: ResizePolicy::FitMax,
+            resize_filter: ResizeFilter::Lanczos3,
+            sharpen: Sharpen::None,
+            validate: false,
+            quiet: true,
+            threads: None,
+            encode_speed: DEFAULT_AVIF_SPEED,
+            codec: OutputCodec::Png,
+            title: Some("Legacy Book".to_string()),
+            author: Some("Old Author".to_string()),
+            language: Some("ja".to_string()),
+            reading_direction: ReadingDirection::Rtl,
+            source_metadata: None,
+            progress_log: None,
+        };
+        let page = json!({
+            "id": "p0001",
+            "index": 0,
+            "label": "1",
+            "type": "page",
+            "source_name": "001.png",
+            "source": {
+                "width": 64,
+                "height": 96,
+                "format": "png"
+            },
+            "resize": {
+                "applied": false,
+                "policy": ResizePolicy::FitMax,
+                "max_width": 160,
+                "max_height": 400,
+                "filter": ResizeFilter::Lanczos3,
+                "sharpen": Sharpen::None,
+                "output_width": 64,
+                "output_height": 96
+            },
+            "full": {
+                "codec": "png",
+                "offset": 0_u64,
+                "size": png_data.len(),
+                "width": 64,
+                "height": 96,
+                "quality": 100
+            }
+        });
+        let legacy_page = EncodedPage {
+            page,
+            variants: vec![EncodedVariant {
+                role: "full",
+                data: png_data,
+                width: 64,
+                height: 96,
+                quality: 100.0,
+                chroma: None,
+            }],
+        };
+        let legacy_pages = vec![legacy_page];
+        let preset_data = preset(PresetName::MangaStandardResized);
+        let (header, index_data, backup_index_data) =
+            assign_offsets_and_indexes(&legacy_args, &preset_data, &legacy_path, &legacy_pages)?;
+        write_maf(
+            &legacy_path,
+            &header,
+            &index_data,
+            &backup_index_data,
+            &legacy_pages,
+        )?;
+        assert!(maf_needs_upgrade(&legacy_path)?);
+
+        let mut upgrade_args = legacy_args.clone();
+        upgrade_args.input = legacy_path.clone();
+        upgrade_args.output = upgraded_path.clone();
+        upgrade_args.validate = true;
+        upgrade_args.source_metadata = Some(read_maf_index(&legacy_path)?["metadata"].clone());
+        upgrade_maf(upgrade_args)?;
+        validate_maf(&upgraded_path)?;
+        let upgraded = read_maf_index(&upgraded_path)?;
+        assert!(upgraded["pages"][0]["image"].is_object());
+        assert!(upgraded["pages"][0]["full"].is_null());
+        assert!(upgraded["pages"][0]["preview"].is_null());
+        assert!(upgraded["pages"][0]["thumbnail"].is_null());
+        assert_eq!(upgraded["metadata"]["title"], "Legacy Book");
+        assert!(!maf_needs_upgrade(&upgraded_path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_maf_header_is_rejected_before_large_allocation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let maf_path = temp.path().join("corrupt.maf");
+        let mut file = File::create(&maf_path)?;
+        file.write_all(MAGIC)?;
+        file.write_all(&(u32::MAX).to_le_bytes())?;
+        file.write_all(&[0_u8; 16])?;
+        assert!(read_maf_header(&maf_path).is_err());
+        assert!(maf_needs_upgrade(&maf_path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn huge_maf_index_is_rejected_before_large_allocation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let maf_path = temp.path().join("huge-index.maf");
+        let header = Header {
+            format: "MAF".to_string(),
+            version: "0.1".to_string(),
+            header_size: HEADER_SIZE,
+            index_offset: HEADER_SIZE as u64,
+            index_size: MAX_INDEX_SIZE + 1,
+            data_offset: HEADER_SIZE as u64,
+            backup_index_offset: HEADER_SIZE as u64,
+            backup_index_size: 2,
+            page_count: 0,
+        };
+        let mut file = File::create(&maf_path)?;
+        write_header(&mut file, &header)?;
+        assert!(read_maf_header(&maf_path).is_err());
+        assert!(maf_needs_upgrade(&maf_path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_with_volume_range_is_split_by_volume_folders() -> Result<()> {
+        if find_7z_exe().is_none() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let zip_path = temp.path().join("Sample vol 01-02.zip");
+        {
+            let file = File::create(&zip_path)?;
+            let mut zip = ZipWriter::new(file);
+            for (folder, color) in [("Sample v01", [255, 0, 0]), ("Sample v02", [0, 0, 255])] {
+                let image = RgbImage::from_pixel(40, 60, Rgb(color));
+                let mut cursor = Cursor::new(Vec::new());
+                DynamicImage::ImageRgb8(image).write_to(&mut cursor, ImageFormat::Png)?;
+                zip.start_file(
+                    format!("{folder}/page001.png"),
+                    SimpleFileOptions::default(),
+                )?;
+                zip.write_all(&cursor.into_inner())?;
+            }
+            zip.finish()?;
+        }
+
+        let options = BatchOptions {
+            root: temp.path().to_path_buf(),
+            preset_name: PresetName::MangaStandardResized,
+            max_width: 160,
+            max_height: 400,
+            resize_policy: ResizePolicy::FitMax,
+            resize_filter: ResizeFilter::Lanczos3,
+            sharpen: Sharpen::None,
+            validate: true,
+            delete_sources: false,
+            overwrite: true,
+            encode_speed: DEFAULT_AVIF_SPEED,
+            codec: OutputCodec::Jpeg,
+            title: None,
+            author: None,
+            language: Some("ja".to_string()),
+            reading_direction: ReadingDirection::Rtl,
+        };
+        let source = BatchSource {
+            input: zip_path.clone(),
+            output: zip_path.with_extension("maf"),
+            source_kind: SourceKind::Archive,
+        };
+        let (sender, _receiver) = mpsc::channel();
+        let outputs = convert_batch_source(&options, &source, sender)?;
+        assert_eq!(outputs.len(), 2);
+        assert!(
+            outputs
+                .iter()
+                .any(|path| path.ends_with("Sample vol 01-02/v01.maf"))
+        );
+        assert!(
+            outputs
+                .iter()
+                .any(|path| path.ends_with("Sample vol 01-02/v02.maf"))
+        );
+        for output in outputs {
+            validate_maf(&output)?;
+        }
         Ok(())
     }
 }

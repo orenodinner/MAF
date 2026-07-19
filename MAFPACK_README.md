@@ -5,7 +5,7 @@
 
 ## 形式
 
-- 1ページ = `thumbnail` + `preview` + `full`
+- 1ページ = `image` チャンク1個
 - 出力コーデックは `avif` / `webp` / `jpeg` / `png`
 - タイル化なし
 - 小さい画像は拡大しない
@@ -36,7 +36,7 @@ GUIを起動:
 .\target\release\mafpack.exe gui
 ```
 
-GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` と画像入りフォルダをMAFへ変換します。成功した変換元だけを削除するチェック、一時中断/再開ボタン、コーデック選択、メタデータ入力もあります。
+GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` / `.rar` / `.cbr`、画像入りフォルダ、旧形式MAFをMAFへ変換します。旧形式MAFは `full` / `preview` / `thumbnail` を含むものだけを対象にし、既定では `book.updated.maf` のような別ファイルへ最新形式で保存します。成功した変換元だけを削除するチェック、一時中断/再開ボタン、コーデック選択、メタデータ入力もあります。
 エンコード速度は `10` が最速、`1` が高圧縮です。既定は全体変換向けに `10` です。
 
 ```powershell
@@ -61,16 +61,22 @@ JSONとして確認:
 .\target\release\mafpack.exe inspect .\book.maf --json
 ```
 
+旧形式MAFを最新形式へ変換:
+
+```powershell
+.\target\release\mafpack.exe upgrade .\old.maf .\old.updated.maf --codec avif
+```
+
 ## プリセット
 
-- `manga_standard_resized`: full 1440x4096, yuv420, quality 38
-- `manga_line_art_resized`: full 1440x4096, yuv444, quality 32
-- `webtoon_resized`: full 1440x8192, yuv420, quality 36
+- `manga_standard_resized`: image 1440x4096, yuv420, quality 38
+- `manga_line_art_resized`: image 1440x4096, yuv444, quality 32
+- `webtoon_resized`: image 1440x8192, yuv420, quality 36
 
 ## 主なオプション
 
-- `--max-width <px>`: full画像の最大幅
-- `--max-height <px>`: full画像の最大高さ
+- `--max-width <px>`: imageチャンクの最大幅
+- `--max-height <px>`: imageチャンクの最大高さ
 - `--resize-policy none|fit_width|fit_height|fit_max`
 - `--resize-filter lanczos3|bicubic`
 - `--sharpen none|light|medium`
