@@ -2,7 +2,7 @@
 
 漫画ZIP/CBZまたは画像フォルダを、MAF v0.1 Resized Page Modeへ変換するRust製CLIです。
 ページ単位の画像処理とAVIFエンコードをRayonで並列処理します。
-任意で `A:\comic_readingNum` の学習済み推論を実行し、iPhone向け漫画ページ経路を同じMAFへ格納できます。
+任意で `A:\comic_readingNum` のProduction v2学習済み推論を実行し、iPhone向け表示グリッド経路を同じMAFへ格納できます。
 
 ## 形式
 
@@ -38,10 +38,10 @@ GUIを起動:
 .\target\release\mafpack.exe gui
 ```
 
-GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` / `.rar` / `.cbr`、画像入りフォルダ、旧形式MAFをMAFへ変換します。旧形式MAFは `full` / `preview` / `thumbnail` を含むものだけを対象にし、既定では `book.updated.maf` のような別ファイルへ最新形式で保存します。成功した変換元だけを削除するチェック、一時中断/再開ボタン、コーデック選択、メタデータ入力もあります。
+GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` / `.rar` / `.cbr`、画像入りフォルダ、旧形式MAFをMAFへ変換します。旧形式MAFは `full` / `preview` / `thumbnail` を含むものだけを対象にし、既定では `book.updated.maf` のような別ファイルへ最新形式で保存します。経路推論を有効にした場合は、最新形式で経路情報がないMAFも対象になり、画像を再圧縮せず `book.routed.maf` へ経路情報を追加します。成功した変換元だけを削除するチェック、一時中断/再開ボタン、コーデック選択、メタデータ入力もあります。
 エンコード速度は `10` が最速、`1` が高圧縮です。既定は全体変換向けに `10` です。
 
-`漫画ページ経路を推論してMAFへ格納する` を有効にすると、`production_inference_v1`のMask2Former、候補採否モデル、YOLO候補生成、コマ数モデル、統合読み順モデルを実行します。台詞検出は正式設定の`Production v1（auto）`が既定です。検証用途として`高速（非Production）`と`台詞補正なし`も選べます。推論中も進捗を表示し、GUI操作は応答します。経路推論は既定で無効です。
+`漫画ページ経路を推論してMAFへ格納する` を有効にすると、コマ検出に加えてProduction v2の独立全体表示判定、グリッド行数判定、境界ヒートマップ、安全4行回収、グリッド経路ランカーを実行します。台詞検出は正式設定の`Production v1（auto）`が既定です。推論中も進捗を表示し、GUI操作は応答します。経路推論は既定で無効です。
 
 ```powershell
 .\target\release\mafpack.exe .\book.zip .\book.maf --preset manga_standard_resized --max-width 1440 --max-height 4096 --no-tiling
@@ -80,6 +80,16 @@ JSONとして確認:
 .\target\release\mafpack.exe upgrade .\old.maf .\old.updated.maf --codec avif
 ```
 
+経路情報がない最新形式MAFへ、画像を再圧縮せずProduction v2グリッド経路を追加:
+
+```powershell
+.\target\release\mafpack.exe add-routes .\book.maf .\book.routed.maf `
+  --comic-reading-root A:\comic_readingNum `
+  --reading-route-speech auto
+```
+
+既に経路情報があるMAFの経路を再推論して置換する場合は `--replace` を追加します。入力と出力には別のパスを指定してください。
+
 ## プリセット
 
 - `manga_standard_resized`: image 1440x4096, yuv420, quality 38
@@ -107,6 +117,8 @@ JSONとして確認:
 - `--python <path>`: 推論に使うPython。既定値は`python`
 - `--reading-route-speech auto|heuristic|none`: 台詞検出。Production v1準拠の既定値は`auto`。`heuristic`は非Productionの高速検証用
 - `--reading-route-batch-size <1-16>`: GPU推論バッチ。既定値は`1`。RTX 4080での検証では`1`が最速
+- `add-routes`: 最新形式MAFの画像チャンクをそのまま保持し、IndexとBackup Indexへ経路情報だけを追加
+- `add-routes --replace`: 既存の経路情報をProduction v2の再推論結果で置換
 
 ## 漫画ページ経路推論
 
@@ -114,9 +126,10 @@ JSONとして確認:
 
 - `A:\comic_readingNum` に学習済みモデルが配置されていること
 - Pythonから `torch`、`transformers`、`timm`、Pillowを読み込めること
+- 既存MAF（AVIFチャンク）へ経路を追加する場合は、Python環境に `pillow-avif-plugin` がインストールされていること
 - 実用速度のためCUDA対応GPUを推奨
 
-MAF変換時は、向き補正が不要なJPEG/PNG/WebPを再エンコードせず推論へ渡します。EXIF orientationの適用が必要な画像やその他の形式だけ一時PNGへ正規化するため、推論座標とMAFのページ座標は一致します。推論器にはMAF経路生成に必要なunits JSONだけを書き出させ、中間マスク出力は省略します。候補採否にはProduction v1の`candidate_action_integrated_v1`と`combined_onepage_frame_v3`を使用します。
+MAF変換時は、向き補正が不要なJPEG/PNG/WebPを再エンコードせず推論へ渡します。EXIF orientationの適用が必要な画像やその他の形式だけ一時PNGへ正規化するため、推論座標とMAFのページ座標は一致します。コマ検出後、モデルを一度だけロードするバッチ経路ランカーが全ページを処理し、3列×可変行の画面中心列を生成します。
 
 推論結果は入力ページ、推論ブリッジ、使用モデル、台詞検出モード、GPUバッチをキーにして`A:\comic_readingNum\.cache\maf_reading_routes`へ保存します。同じ書籍と設定の再変換では経路推論を再利用し、入力・モデル・実装・モード・バッチのいずれかが変わると自動的に再推論します。推論後は次をIndexへ保存します。
 
@@ -128,6 +141,8 @@ MAF変換時は、向き補正が不要なJPEG/PNG/WebPを再エンコードせ�
 - 原画像と格納画像のSHA-256
 
 低信頼、重複候補、単一コマ、ページ絵などは無理にコマ送りせず、`guide.mode = "page"`として安全なページ全体表示へフォールバックします。Production v1の候補採否モデルは実際の最終候補へ適用します。
+
+既存MAFの経路追加では、MAFの`source_name`がJPEGでも、格納チャンクがAVIFの場合があります。AVIFチャンクは再圧縮せず推論用一時フォルダへコピーし、`pillow-avif-plugin`で読み込みます。これにより既存画像の再エンコードを避けます。
 
 ### `test.zip`での速度検証
 

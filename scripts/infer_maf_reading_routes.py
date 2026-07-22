@@ -11,6 +11,7 @@ from typing import Any
 
 REFERENCE_VIEWPORT = (390, 844)
 DEFAULT_ZOOM_MULTIPLIER = 3.2
+GRID_ZOOM_MULTIPLIER = 2.0
 
 
 def main() -> int:
@@ -41,7 +42,10 @@ def main() -> int:
     units_dir = Path(args.units_dir).resolve() if args.units_dir else run_inference(
         engine_root, input_dir, work_dir, args.speech_text, max(1, args.batch_size)
     )
-    bundle = export_bundle(engine_root, units_dir)
+    grid_routes_dir = run_grid_inference(
+        engine_root, input_dir, units_dir, work_dir, max(1, args.batch_size)
+    )
+    bundle = export_bundle(engine_root, units_dir, grid_routes_dir)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -54,7 +58,11 @@ def main() -> int:
 def configure_engine_imports(engine_root: Path) -> None:
     required = [
         engine_root / "tools" / "infer_mask2former_instance_order_poc.py",
+        engine_root / "tools" / "infer_grid_route_ranker_batch.py",
         engine_root / "src" / "manga_reading_engine" / "reading_route.py",
+        engine_root / "models" / "trained" / "full_page_binary_v2" / "best.pt",
+        engine_root / "models" / "trained" / "row34_boundary_heatmap_v3" / "best.pt",
+        engine_root / "models" / "trained" / "row34_safe_recovery_v4.joblib",
     ]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
@@ -100,8 +108,21 @@ def run_inference(
     return output_dir / "units"
 
 
-def export_bundle(engine_root: Path, units_dir: Path) -> dict[str, Any]:
-    from manga_reading_engine.reading_route import plan_page_reading_route
+def run_grid_inference(
+    engine_root: Path, input_dir: Path, units_dir: Path, work_dir: Path, batch_size: int
+) -> Path:
+    output_dir = work_dir / "grid_routes"
+    command = [
+        sys.executable, "-u",
+        str(engine_root / "tools" / "infer_grid_route_ranker_batch.py"),
+        "--input-dir", str(input_dir), "--units-dir", str(units_dir),
+        "--output-dir", str(output_dir), "--batch-size", str(max(1, batch_size)),
+    ]
+    subprocess.run(command, cwd=engine_root, check=True)
+    return output_dir
+
+
+def export_bundle(engine_root: Path, units_dir: Path, grid_routes_dir: Path) -> dict[str, Any]:
 
     units_paths = sorted(units_dir.glob("*.units.json"), key=lambda path: path.name.lower())
     if not units_paths:
@@ -111,12 +132,12 @@ def export_bundle(engine_root: Path, units_dir: Path) -> dict[str, Any]:
     for page_index, units_path in enumerate(units_paths):
         units_page = json.loads(units_path.read_text(encoding="utf-8"))
         units_page["page_index"] = page_index
-        route = plan_page_reading_route(
-            units_page,
-            screen_width=REFERENCE_VIEWPORT[0],
-            screen_height=REFERENCE_VIEWPORT[1],
-        )
-        pages.append({"page_index": page_index, "guide": route_to_guide(units_page, route)})
+        stem = units_path.name[: -len(".units.json")]
+        grid_path = grid_routes_dir / f"{stem}.grid-route.json"
+        if not grid_path.is_file():
+            raise RuntimeError(f"Grid route was not generated: {grid_path}")
+        grid_route = json.loads(grid_path.read_text(encoding="utf-8"))
+        pages.append({"page_index": page_index, "guide": grid_route_to_guide(units_page, grid_route)})
 
     return {
         "reading_route": {
@@ -128,17 +149,69 @@ def export_bundle(engine_root: Path, units_dir: Path) -> dict[str, Any]:
             "coordinate_system": "normalized_top_left",
             "bbox_format": "xyxy",
             "reference_viewport_points": list(REFERENCE_VIEWPORT),
-            "default_zoom_multiplier": DEFAULT_ZOOM_MULTIPLIER,
+            "default_zoom_multiplier": GRID_ZOOM_MULTIPLIER,
             "reading_direction": "rtl",
+            "profile": "grid_route_production_v2",
             "model_versions": {
                 "panel": "mask2former_integrated_v1",
                 "order": "reading_order_integrated_v1",
                 "candidate_postprocessing": "candidate_action_integrated_v1",
                 "candidate_generator": "combined_onepage_frame_v3",
+                "full_page_gate": "full_page_binary_v2",
+                "row_boundary": "row34_boundary_heatmap_v3",
+                "safe_row4_recovery": "row34_safe_recovery_v4",
+                "grid_route": "grid_route_ranker_schema_1.6",
             },
         },
         "pages": pages,
     }
+
+
+def grid_route_to_guide(units_page: dict[str, Any], route: dict[str, Any]) -> dict[str, Any]:
+    rows, columns = [int(value) for value in route.get("grid", [3, 3])]
+    mode = "page" if route.get("route_mode") == "full_page" else "guided"
+    centers = route.get("centers_norm", [])
+    cells = route.get("route", [])
+    steps = []
+    if mode == "guided":
+        if not centers or len(centers) != len(cells):
+            raise ValueError("Grid route centers and cells do not match")
+        for index, (cell, center) in enumerate(zip(cells, centers), 1):
+            row, column = parse_grid_cell(str(cell), rows, columns)
+            steps.append({
+                "step_id": f"p{int(units_page['page_index']):04d}_s{index:03d}",
+                "unit_id": f"grid_{cell}", "panel_order": index,
+                "segment_index": 1, "segment_count": 1, "unit_type": "viewport_grid",
+                "source_bbox_norm": [column / columns, row / rows, (column + 1) / columns, (row + 1) / rows],
+                "center_norm": [float(center[0]), float(center[1])],
+                "zoom_multiplier": GRID_ZOOM_MULTIPLIER, "attention_boxes_norm": [],
+                "confidence": round(float(route.get("ranker_confidence") or 0.0), 6),
+                "reason": str(route.get("reason", "grid_route_production_v2")),
+                "transition": {"duration_ms": 280, "curve": "ease_in_out"},
+            })
+    return {
+        "schema_version": "1.1", "mode": mode,
+        "reason": str(route.get("reason", "grid_route_production_v2")),
+        "coordinate_source": {"width": int(units_page["width"]), "height": int(units_page["height"]), "orientation_applied": True},
+        "quality": {
+            "panel_count": int(route.get("panel_count", len(units_page.get("reading_units", [])))),
+            "panel_confidence": None, "order_confidence": route.get("ranker_confidence"),
+            "requires_review": bool(route.get("row_needs_review", False)), "warnings": [],
+            "predicted_rows": route.get("predicted_rows"), "row_source": route.get("row_source"),
+        },
+        "grid": [rows, columns], "route_key": route.get("route_key"), "steps": steps,
+        "inference": {key: route.get(key) for key in ("schema_version", "full_page_probability", "panel_predicted_rows", "row_auto_commit", "row34_consensus", "row34_safe_recovery_shadow") if key in route},
+    }
+
+
+def parse_grid_cell(cell: str, rows: int, columns: int) -> tuple[int, int]:
+    if not cell.startswith("r") or "c" not in cell:
+        raise ValueError(f"Invalid grid cell: {cell}")
+    row_text, column_text = cell[1:].split("c", 1)
+    row, column = int(row_text), int(column_text)
+    if not (0 <= row < rows and 0 <= column < columns):
+        raise ValueError(f"Grid cell outside grid: {cell} in {rows}x{columns}")
+    return row, column
 
 
 def route_to_guide(units_page: dict[str, Any], route: Any) -> dict[str, Any]:

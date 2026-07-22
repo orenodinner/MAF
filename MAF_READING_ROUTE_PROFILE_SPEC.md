@@ -579,6 +579,12 @@ GUIでは`漫画ページ経路を推論してMAFへ格納する`を有効にす
 
 生成時の台詞検出はProduction v1の正式設定である`auto`を既定で使用する。CLIでは`--reading-route-speech auto`、GUIでは`Production v1（auto）`と表示する。`heuristic`と`none`は検証用の非Production設定であり、格納する本プロファイルのschemaには影響しない。
 
+## Production v2 グリッド経路拡張
+
+`reading_route.profile = "grid_route_production_v2"`の場合、コマ単位の全候補を移動する代わりに、3列×可変行の表示グリッド中心を`guide.steps`へ格納する。`guide.grid`は`[rows, columns]`、各stepの`unit_type`は`viewport_grid`、`center_norm`は画面中心、`source_bbox_norm`は対応グリッドセルを表す。全体表示判定ページは`guide.mode = "page"`かつstepsを空にする。
+
+使用モデルは`reading_route.model_versions`へ`full_page_binary_v2`、`row34_boundary_heatmap_v3`、`row34_safe_recovery_v4`、`grid_route_ranker_schema_1.6`として記録する。既存MAFへの追加では画像チャンクを再圧縮せず、IndexとBackup Indexおよびguideだけを再構築する。
+
 向き補正が不要なJPEG/PNG/WebPは推論用PNGへ再エンコードせず、経路生成に不要な検出JSON・マスク出力を省略する。コマ候補はProduction v1のMask2FormerとYOLOから生成し、`candidate_action_integrated_v1`でKEEP / REMOVE / RECOVERを決定し、`reading_order_integrated_v1`で順序を決定する。同じページデータ、モデル、推論実装、台詞検出モード、GPUバッチに対する経路bundleは`comic_readingNum/.cache/maf_reading_routes`から再利用できる。キャッシュを利用した場合も、ページ数、ページ名、guide構造を検証してからIndexへ格納する。
 
 `auto`台詞検出では、同じNDLOCRモデル・CPU設定・信頼度閾値を維持したまま未処理ページを1回のプロセスで事前処理し、従来と同じ画像SHA-256単位の結果キャッシュへ保存してよい。

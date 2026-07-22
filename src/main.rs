@@ -99,6 +99,8 @@ struct Cli {
 enum Command {
     Pack(PackArgs),
     Upgrade(UpgradeArgs),
+    /// Add Production v1 reading routes to a current MAF without re-encoding images.
+    AddRoutes(AddRoutesArgs),
     Inspect(InspectArgs),
     Gui,
 }
@@ -189,6 +191,26 @@ struct UpgradeArgs {
     reading_direction: ReadingDirection,
     #[arg(long, action = ArgAction::SetTrue)]
     infer_reading_route: bool,
+    #[arg(long, default_value = DEFAULT_COMIC_READING_ROOT)]
+    comic_reading_root: PathBuf,
+    #[arg(long, default_value = "python")]
+    python: PathBuf,
+    #[arg(long, value_enum, default_value_t = ReadingRouteSpeech::Auto)]
+    reading_route_speech: ReadingRouteSpeech,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+    reading_route_batch_size: u8,
+}
+
+#[derive(Parser, Clone)]
+struct AddRoutesArgs {
+    input: PathBuf,
+    output: PathBuf,
+    #[arg(long, action = ArgAction::SetTrue)]
+    replace: bool,
+    #[arg(long, action = ArgAction::SetTrue)]
+    no_validate: bool,
+    #[arg(long)]
+    quiet: bool,
     #[arg(long, default_value = DEFAULT_COMIC_READING_ROOT)]
     comic_reading_root: PathBuf,
     #[arg(long, default_value = "python")]
@@ -353,6 +375,7 @@ fn main() -> Result<()> {
     match cli.command {
         Some(Command::Pack(args)) => pack(to_effective_from_pack(args)?)?,
         Some(Command::Upgrade(args)) => upgrade_maf(to_effective_from_upgrade(args)?)?,
+        Some(Command::AddRoutes(args)) => add_routes_to_maf(args, None)?,
         Some(Command::Inspect(args)) => inspect(args)?,
         Some(Command::Gui) => open_gui()?,
         None => {
@@ -434,6 +457,7 @@ enum SourceKind {
     Archive,
     ImageFolder,
     Maf,
+    MafRoute,
 }
 
 enum WorkerMessage {
@@ -735,7 +759,7 @@ impl eframe::App for GuiApp {
             ui.horizontal(|ui| {
                 ui.checkbox(
                     &mut self.infer_reading_route,
-                    "漫画ページ経路を推論してMAFへ格納する",
+                    "漫画ページ経路を推論して格納する（ZIP・画像・経路なしMAF）",
                 );
             });
             if self.infer_reading_route {
@@ -977,7 +1001,7 @@ impl GuiApp {
 
 fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sender<WorkerMessage>) {
     append_app_log(&format!("batch start: root={}", options.root.display()));
-    let sources = match collect_batch_sources(&options.root, &sender) {
+    let sources = match collect_batch_sources(&options, &sender) {
         Ok(sources) => sources,
         Err(error) => {
             let _ = sender.send(WorkerMessage::Failed {
@@ -1067,9 +1091,10 @@ fn run_batch(options: BatchOptions, paused: Arc<AtomicBool>, sender: mpsc::Sende
 }
 
 fn collect_batch_sources(
-    root: &Path,
+    options: &BatchOptions,
     sender: &mpsc::Sender<WorkerMessage>,
 ) -> Result<Vec<BatchSource>> {
+    let root = &options.root;
     if !root.is_dir() {
         bail!("対象フォルダが存在しません: {}", root.display());
     }
@@ -1079,6 +1104,7 @@ fn collect_batch_sources(
     let mut scanned_files = 0usize;
     let mut archives = 0usize;
     let mut legacy_mafs = 0usize;
+    let mut route_less_mafs = 0usize;
     let _ = sender.send(WorkerMessage::Log(format!(
         "スキャン中: {}",
         root.display()
@@ -1109,10 +1135,24 @@ fn collect_batch_sources(
                         });
                     }
                     Ok(false) => {
-                        let _ = sender.send(WorkerMessage::Log(format!(
-                            "最新MAFをスキップ: {}",
-                            path.display()
-                        )));
+                        if options.reading_route.enabled && !maf_has_reading_routes(path)? {
+                            route_less_mafs += 1;
+                            sources.push(BatchSource {
+                                input: path.to_path_buf(),
+                                output: routed_maf_output_path(path)?,
+                                source_kind: SourceKind::MafRoute,
+                            });
+                        } else {
+                            let reason = if options.reading_route.enabled {
+                                "経路情報を格納済み"
+                            } else {
+                                "最新形式"
+                            };
+                            let _ = sender.send(WorkerMessage::Log(format!(
+                                "MAFをスキップ（{reason}）: {}",
+                                path.display()
+                            )));
+                        }
                     }
                     Err(error) => {
                         let _ = sender.send(WorkerMessage::Log(format!(
@@ -1138,10 +1178,11 @@ fn collect_batch_sources(
     }
 
     let _ = sender.send(WorkerMessage::Log(format!(
-        "スキャン完了: ファイル {} 件、アーカイブ {} 件、旧MAF {} 件、画像フォルダ候補 {} 件",
+        "スキャン完了: ファイル {} 件、アーカイブ {} 件、旧MAF {} 件、経路なしMAF {} 件、画像フォルダ候補 {} 件",
         scanned_files,
         archives,
         legacy_mafs,
+        route_less_mafs,
         image_dirs.len()
     )));
 
@@ -1183,11 +1224,40 @@ fn upgraded_maf_output_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(format!("{stem}.updated.maf")))
 }
 
+fn routed_maf_output_path(path: &Path) -> Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("MAFファイル名を取得できません: {}", path.display()))?;
+    Ok(path.with_file_name(format!("{stem}.routed.maf")))
+}
+
 fn convert_batch_source(
     options: &BatchOptions,
     source: &BatchSource,
     sender: mpsc::Sender<WorkerMessage>,
 ) -> Result<Vec<PathBuf>> {
+    if matches!(source.source_kind, SourceKind::MafRoute) {
+        if source.output.exists() && options.overwrite {
+            fs::remove_file(&source.output)
+                .with_context(|| format!("既存MAFを削除できません: {}", source.output.display()))?;
+        }
+        add_routes_to_maf(
+            AddRoutesArgs {
+                input: source.input.clone(),
+                output: source.output.clone(),
+                replace: false,
+                no_validate: !options.validate,
+                quiet: true,
+                comic_reading_root: options.reading_route.engine_root.clone(),
+                python: options.reading_route.python.clone(),
+                reading_route_speech: options.reading_route.speech,
+                reading_route_batch_size: options.reading_route.batch_size,
+            },
+            Some(sender),
+        )?;
+        return Ok(vec![source.output.clone()]);
+    }
     if matches!(source.source_kind, SourceKind::Maf) {
         if source.output.exists() && options.overwrite {
             fs::remove_file(&source.output)
@@ -1559,8 +1629,10 @@ fn sanitize_file_stem(value: &str) -> String {
 
 fn delete_batch_source(source: &BatchSource) -> Result<()> {
     match source.source_kind {
-        SourceKind::Archive | SourceKind::Maf => fs::remove_file(&source.input)
-            .with_context(|| format!("ファイルを削除できません: {}", source.input.display())),
+        SourceKind::Archive | SourceKind::Maf | SourceKind::MafRoute => {
+            fs::remove_file(&source.input)
+                .with_context(|| format!("ファイルを削除できません: {}", source.input.display()))
+        }
         SourceKind::ImageFolder => delete_supported_images_in_folder(&source.input),
     }
 }
@@ -1768,6 +1840,220 @@ fn upgrade_maf(args: EffectivePackArgs) -> Result<()> {
         format!("旧MAF読み込み完了: {} ページを抽出", pages.len()),
     );
     pack_pages(args, pages)
+}
+
+fn maf_has_reading_routes(path: &Path) -> Result<bool> {
+    let index = read_maf_index(path)?;
+    Ok(
+        index["extensions"]["comic_reading_route"].as_str() == Some("1.0")
+            && index["reading_route"].is_object(),
+    )
+}
+
+fn add_routes_to_maf(
+    args: AddRoutesArgs,
+    progress_log: Option<mpsc::Sender<WorkerMessage>>,
+) -> Result<()> {
+    if args.input == args.output {
+        bail!("入力MAFと出力MAFには別のパスを指定してください");
+    }
+    if args.output.exists() {
+        bail!("出力先が既に存在します: {}", args.output.display());
+    }
+    if maf_needs_upgrade(&args.input)? {
+        bail!(
+            "旧形式MAFには先にupgradeを実行してください: {}",
+            args.input.display()
+        );
+    }
+    if maf_has_reading_routes(&args.input)? && !args.replace {
+        bail!("このMAFには既に経路情報があります。置換する場合は--replaceを指定してください");
+    }
+
+    let mut index = read_maf_index(&args.input)?;
+    let pages = read_maf_pages(&args.input)?;
+    let reading_direction = match index["metadata"]["reading_direction"].as_str() {
+        Some("ltr") => ReadingDirection::Ltr,
+        Some("vertical") => ReadingDirection::Vertical,
+        _ => ReadingDirection::Rtl,
+    };
+    let effective = EffectivePackArgs {
+        input: args.input.clone(),
+        output: args.output.clone(),
+        preset_name: PresetName::MangaStandardResized,
+        max_width: 1440,
+        max_height: 4096,
+        resize_policy: ResizePolicy::None,
+        resize_filter: ResizeFilter::Lanczos3,
+        sharpen: Sharpen::None,
+        validate: !args.no_validate,
+        quiet: args.quiet,
+        threads: None,
+        encode_speed: DEFAULT_AVIF_SPEED,
+        codec: OutputCodec::Avif,
+        title: None,
+        author: None,
+        language: None,
+        reading_direction,
+        reading_route: ReadingRouteOptions {
+            enabled: true,
+            engine_root: args.comic_reading_root,
+            python: args.python,
+            speech: args.reading_route_speech,
+            batch_size: args.reading_route_batch_size,
+        },
+        reading_route_metadata: None,
+        source_metadata: None,
+        progress_log,
+    };
+    send_pack_log(
+        &effective,
+        format!("既存MAFへの経路推論を開始: {} ページ", pages.len()),
+    );
+    let (mut route_metadata, guides) = infer_reading_routes(&effective, &pages)?;
+    let page_count = pages.len();
+    // read_maf_pages returns the current image chunks verbatim. Move those
+    // buffers into the writer after inference instead of reading/cloning the
+    // whole book a second time.
+    let chunks: Vec<Vec<u8>> = pages.into_iter().map(|page| page.data).collect();
+    route_metadata["reading_direction"] = json!(reading_direction);
+    let page_values = index["pages"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("index pages is not an array"))?;
+    if page_values.len() != guides.len() || page_values.len() != chunks.len() {
+        bail!("MAFページ数と推論結果数が一致しません");
+    }
+    for ((page, guide), chunk) in page_values.iter_mut().zip(guides).zip(&chunks) {
+        let sha = sha256_hex(chunk);
+        page["image"]["sha256"] = json!(sha);
+        let mut guide = guide.ok_or_else(|| anyhow!("一部ページの経路がありません"))?;
+        guide["bound_image_sha256"] = json!(sha);
+        page["guide"] = guide;
+    }
+    if !index["extensions"].is_object() {
+        index["extensions"] = json!({});
+    }
+    index["extensions"]["comic_reading_route"] = json!("1.0");
+    index["reading_route"] = route_metadata;
+    write_maf_with_preserved_images(&args.output, index, &chunks)?;
+    if effective.validate {
+        validate_maf(&args.output)?;
+    }
+    let size_mb = fs::metadata(&args.output)?.len() as f64 / (1024.0 * 1024.0);
+    send_pack_log(
+        &effective,
+        format!(
+            "経路追加完了（画像再圧縮なし）: {} ({size_mb:.2} MiB, {} pages)",
+            args.output.display(),
+            page_count
+        ),
+    );
+    if !effective.quiet {
+        println!(
+            "Added reading routes to {} ({:.2} MiB, {} pages; image chunks preserved)",
+            args.output.display(),
+            size_mb,
+            page_count
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_current_maf_image_chunks(input: &Path, index: &Value) -> Result<Vec<Vec<u8>>> {
+    let pages = index["pages"]
+        .as_array()
+        .ok_or_else(|| anyhow!("index pages is not an array"))?;
+    let mut file = File::open(input)?;
+    let file_size = file.metadata()?.len();
+    let mut chunks = Vec::with_capacity(pages.len());
+    let mut total = 0_u64;
+    for (page_index, page) in pages.iter().enumerate() {
+        if !page["image"].is_object()
+            || page["full"].is_object()
+            || page["preview"].is_object()
+            || page["thumbnail"].is_object()
+        {
+            bail!(
+                "経路だけを追加できるのは1ページ1 imageチャンクの現行MAFです: page {}",
+                page_index + 1
+            );
+        }
+        let offset = page["image"]["offset"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("image offsetがありません: page {}", page_index + 1))?;
+        let size = page["image"]["size"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("image sizeがありません: page {}", page_index + 1))?;
+        if size > MAX_MAF_PAGE_CHUNK_SIZE
+            || offset.checked_add(size).is_none_or(|end| end > file_size)
+        {
+            bail!("画像チャンク範囲が不正です: page {}", page_index + 1);
+        }
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("画像チャンク合計サイズがオーバーフローしました"))?;
+        if total > MAX_MAF_UPGRADE_INPUT_BYTES {
+            bail!("MAF入力が大きすぎます: {total} bytes");
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let mut data = vec![0_u8; size as usize];
+        file.read_exact(&mut data)?;
+        chunks.push(data);
+    }
+    Ok(chunks)
+}
+
+fn write_maf_with_preserved_images(
+    output: &Path,
+    mut index: Value,
+    chunks: &[Vec<u8>],
+) -> Result<()> {
+    let data_size: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+    let page_count = chunks.len();
+    let mut data_offset = HEADER_SIZE as u64;
+    for _ in 0..20 {
+        let mut cursor = data_offset;
+        let pages = index["pages"]
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("index pages is not an array"))?;
+        for (page, chunk) in pages.iter_mut().zip(chunks) {
+            page["image"]["offset"] = json!(cursor);
+            page["image"]["size"] = json!(chunk.len());
+            cursor += chunk.len() as u64;
+        }
+        let index_data = serde_json::to_vec(&index)?;
+        let next_data_offset = HEADER_SIZE as u64 + index_data.len() as u64;
+        if next_data_offset == data_offset {
+            let backup_index_offset = data_offset + data_size;
+            let header = Header {
+                format: "MAF".to_string(),
+                version: "0.1".to_string(),
+                header_size: HEADER_SIZE,
+                index_offset: HEADER_SIZE as u64,
+                index_size: index_data.len() as u64,
+                data_offset,
+                backup_index_offset,
+                backup_index_size: index_data.len() as u64,
+                page_count,
+            };
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let parent = output.parent().unwrap_or_else(|| Path::new("."));
+            let mut temp = NamedTempFile::new_in(parent)?;
+            write_header(&mut temp, &header)?;
+            temp.write_all(&index_data)?;
+            for chunk in chunks {
+                temp.write_all(chunk)?;
+            }
+            temp.write_all(&index_data)?;
+            temp.persist(output)?;
+            return Ok(());
+        }
+        data_offset = next_data_offset;
+    }
+    bail!("Could not stabilize MAF offsets while adding routes.")
 }
 
 fn pack(args: EffectivePackArgs) -> Result<()> {
@@ -2079,6 +2365,17 @@ fn parse_route_bundle(bundle: &Value, pages: &[PageInput]) -> Result<(Value, Vec
 
 fn prepare_inference_pages(pages: &[PageInput], input_dir: &Path) -> Result<()> {
     for (index, page) in pages.iter().enumerate() {
+        // Current MAF pages are often AVIF even when source_name is a .jpg.
+        // Keep this encoded chunk intact and let the inference Python process
+        // decode it through pillow-avif-plugin. Rust's image decoder is not
+        // reliable for every AVIF encoder variant found in older MAF files.
+        if page.suffix.eq_ignore_ascii_case("avif") {
+            fs::write(
+                input_dir.join(format!("p{:05}.avif", index + 1)),
+                &page.data,
+            )?;
+            continue;
+        }
         let direct_copy = matches!(page.suffix.as_str(), "jpg" | "jpeg" | "png" | "webp")
             && exif_orientation_value(&page.data) == 1;
         if direct_copy {
@@ -2114,7 +2411,7 @@ fn reading_route_cache_key(
     batch_size: u8,
 ) -> Result<String> {
     let mut digest = Sha256::new();
-    digest.update(b"maf-reading-route-cache-v2\0");
+    digest.update(b"maf-reading-route-cache-v3-grid-production-v2\0");
     digest.update(READING_ROUTE_BRIDGE.as_bytes());
     digest.update(reading_route_speech_name(speech).as_bytes());
     digest.update([batch_size.max(1)]);
@@ -2125,6 +2422,8 @@ fn reading_route_cache_key(
     for relative in [
         "config/production_inference_v1.json",
         "tools/infer_mask2former_instance_order_poc.py",
+        "tools/infer_grid_route_ranker_batch.py",
+        "tools/infer_grid_route_ranker.py",
         "tools/infer_segmentation_order_poc.py",
         "src/manga_reading_engine",
         "models/trained/mask2former_integrated_v1",
@@ -2132,6 +2431,16 @@ fn reading_route_cache_key(
         "models/trained/candidate_action_integrated_v1.joblib",
         "models/trained/combined_onepage_frame_v3/best.pt",
         "models/trained/panel_count_integrated_v1/best.pt",
+        "models/trained/grid_route_v1/best.pt",
+        "models/trained/grid_route_ranker_v1.joblib",
+        "models/trained/grid_row_panel_v1.joblib",
+        "models/trained/grid_row_core_v4_preserved/best.pt",
+        "models/trained/row34_boundary_direct_v1.joblib",
+        "models/trained/row34_production_stacker_v2_robust.joblib",
+        "models/trained/full_page_binary_v2/best.pt",
+        "models/trained/row34_boundary_heatmap_v3/best.pt",
+        "models/trained/row34_boundary_heatmap_rescue_v3.json",
+        "models/trained/row34_safe_recovery_v4.joblib",
     ] {
         update_path_metadata_digest(&mut digest, &engine_root.join(relative))?;
     }
@@ -3224,6 +3533,101 @@ mod tests {
         assert!(index["pages"][0]["preview"].is_null());
         assert!(index["pages"][0]["full"].is_null());
         assert_eq!(index["pages"][1]["resize"]["applied"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn routes_can_be_added_without_changing_image_chunks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("plain.maf");
+        let routed = temp.path().join("plain.routed.maf");
+        let image = RgbImage::from_pixel(48, 72, Rgb([12, 34, 56]));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image).write_to(&mut cursor, ImageFormat::Png)?;
+        let png = cursor.into_inner();
+        let args = EffectivePackArgs {
+            input: PathBuf::from("source.zip"),
+            output: source.clone(),
+            preset_name: PresetName::MangaStandardResized,
+            max_width: 1440,
+            max_height: 4096,
+            resize_policy: ResizePolicy::None,
+            resize_filter: ResizeFilter::Lanczos3,
+            sharpen: Sharpen::None,
+            validate: true,
+            quiet: true,
+            threads: None,
+            encode_speed: DEFAULT_AVIF_SPEED,
+            codec: OutputCodec::Png,
+            title: Some("Route Test".to_string()),
+            author: None,
+            language: Some("ja".to_string()),
+            reading_direction: ReadingDirection::Rtl,
+            reading_route: ReadingRouteOptions {
+                enabled: false,
+                engine_root: PathBuf::from(DEFAULT_COMIC_READING_ROOT),
+                python: PathBuf::from("python"),
+                speech: ReadingRouteSpeech::Auto,
+                batch_size: 1,
+            },
+            reading_route_metadata: None,
+            source_metadata: None,
+            progress_log: None,
+        };
+        let page_input = PageInput {
+            name: "001.png".to_string(),
+            suffix: "png".to_string(),
+            data: png,
+        };
+        let preset_data = preset(args.preset_name);
+        let encoded = encode_page(&page_input, 0, &args, &preset_data, None)?;
+        let (header, primary, backup) = assign_offsets_and_indexes(
+            &args,
+            &preset_data,
+            &args.input,
+            std::slice::from_ref(&encoded),
+        )?;
+        write_maf(&source, &header, &primary, &backup, &[encoded])?;
+
+        let mut index = read_maf_index(&source)?;
+        let original_chunks = read_current_maf_image_chunks(&source, &index)?;
+        let sha = sha256_hex(&original_chunks[0]);
+        index["extensions"] = json!({"comic_reading_route": "1.0"});
+        index["reading_route"] = json!({
+            "schema_version": "1.0",
+            "reading_direction": "rtl"
+        });
+        index["pages"][0]["image"]["sha256"] = json!(sha);
+        index["pages"][0]["guide"] = json!({
+            "schema_version": "1.0",
+            "mode": "page",
+            "reason": "fewer_than_two_reliable_panels",
+            "coordinate_source": {"width": 48, "height": 72, "orientation_applied": true},
+            "quality": {"panel_count": 1, "panel_confidence": 1.0, "order_confidence": null, "requires_review": true, "warnings": []},
+            "steps": [],
+            "bound_image_sha256": sha
+        });
+        write_maf_with_preserved_images(&routed, index, &original_chunks)?;
+        validate_maf(&routed)?;
+        let routed_chunks = read_current_maf_image_chunks(&routed, &read_maf_index(&routed)?)?;
+        assert_eq!(original_chunks, routed_chunks);
+        assert!(!maf_has_reading_routes(&source)?);
+        assert!(maf_has_reading_routes(&routed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn avif_maf_chunks_are_passed_to_inference_without_rust_decode() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image = RgbImage::from_pixel(32, 48, Rgb([90, 100, 110]));
+        let avif = encode_image(&image, 38.0, OutputCodec::Avif, DEFAULT_AVIF_SPEED)?;
+        let pages = vec![PageInput {
+            name: "00001.jpg".to_string(),
+            suffix: "avif".to_string(),
+            data: avif.clone(),
+        }];
+        prepare_inference_pages(&pages, temp.path())?;
+        assert_eq!(fs::read(temp.path().join("p00001.avif"))?, avif);
         Ok(())
     }
 
