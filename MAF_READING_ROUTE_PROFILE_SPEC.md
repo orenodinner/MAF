@@ -585,6 +585,13 @@ GUIでは`漫画ページ経路を推論してMAFへ格納する`を有効にす
 
 使用モデルは`reading_route.model_versions`へ`full_page_binary_v2`、`row34_boundary_heatmap_v3`、`row34_safe_recovery_v4`、`grid_route_ranker_schema_1.6`として記録する。既存MAFへの追加では画像チャンクを再圧縮せず、IndexとBackup Indexおよびguideだけを再構築する。
 
+各ページの`guide.horizontal_sweep`には、スマートフォンの縦幅に合わせた横往復表示用として
+`horizontal_sweep_production_panel_fusion_v2`の推論結果を格納する。`round_trips`は0〜3、
+通常ページの`pass_count`は`2 * round_trips + 2`、開始点は`top_right`、終了点は
+`bottom_left`とする。`single_image = true`の場合は移動しないため`round_trips = 0`、
+`pass_count = 1`とし、通常の0往復（2パス）と区別する。従来の`guide.steps`は互換表示用に
+維持し、対応ビューアは`guide.horizontal_sweep`を優先してよい。
+
 向き補正が不要なJPEG/PNG/WebPは推論用PNGへ再エンコードせず、経路生成に不要な検出JSON・マスク出力を省略する。コマ候補はProduction v1のMask2FormerとYOLOから生成し、`candidate_action_integrated_v1`でKEEP / REMOVE / RECOVERを決定し、`reading_order_integrated_v1`で順序を決定する。同じページデータ、モデル、推論実装、台詞検出モード、GPUバッチに対する経路bundleは`comic_readingNum/.cache/maf_reading_routes`から再利用できる。キャッシュを利用した場合も、ページ数、ページ名、guide構造を検証してからIndexへ格納する。
 
 `auto`台詞検出では、同じNDLOCRモデル・CPU設定・信頼度閾値を維持したまま未処理ページを1回のプロセスで事前処理し、従来と同じ画像SHA-256単位の結果キャッシュへ保存してよい。

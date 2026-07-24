@@ -99,7 +99,7 @@ struct Cli {
 enum Command {
     Pack(PackArgs),
     Upgrade(UpgradeArgs),
-    /// Add Production v1 reading routes to a current MAF without re-encoding images.
+    /// Add Production v2 grid routes and Panel Fusion v2 sweep counts without re-encoding images.
     AddRoutes(AddRoutesArgs),
     Inspect(InspectArgs),
     Gui,
@@ -1163,6 +1163,18 @@ fn collect_batch_sources(
                     }
                 }
             } else if is_archive_extension(&extension) {
+                let sibling_maf = path.with_extension("maf");
+                if options.reading_route.enabled
+                    && sibling_maf.is_file()
+                    && maf_has_any_reading_routes(&sibling_maf).unwrap_or(false)
+                    && !maf_has_reading_routes(&sibling_maf).unwrap_or(false)
+                {
+                    let _ = sender.send(WorkerMessage::Log(format!(
+                        "アーカイブをスキップ（既存MAFを最新経路へ更新）: {}",
+                        path.display()
+                    )));
+                    continue;
+                }
                 archives += 1;
                 sources.push(BatchSource {
                     input: path.to_path_buf(),
@@ -1846,6 +1858,16 @@ fn maf_has_reading_routes(path: &Path) -> Result<bool> {
     let index = read_maf_index(path)?;
     Ok(
         index["extensions"]["comic_reading_route"].as_str() == Some("1.0")
+            && index["reading_route"].is_object()
+            && index["reading_route"]["model_versions"]["horizontal_sweep"].as_str()
+                == Some("horizontal_sweep_production_panel_fusion_v2"),
+    )
+}
+
+fn maf_has_any_reading_routes(path: &Path) -> Result<bool> {
+    let index = read_maf_index(path)?;
+    Ok(
+        index["extensions"]["comic_reading_route"].as_str() == Some("1.0")
             && index["reading_route"].is_object(),
     )
 }
@@ -2411,7 +2433,7 @@ fn reading_route_cache_key(
     batch_size: u8,
 ) -> Result<String> {
     let mut digest = Sha256::new();
-    digest.update(b"maf-reading-route-cache-v3-grid-production-v2\0");
+    digest.update(b"maf-reading-route-cache-v4-grid-production-v2-sweep-panel-fusion-v2\0");
     digest.update(READING_ROUTE_BRIDGE.as_bytes());
     digest.update(reading_route_speech_name(speech).as_bytes());
     digest.update([batch_size.max(1)]);
@@ -2423,6 +2445,7 @@ fn reading_route_cache_key(
         "config/production_inference_v1.json",
         "tools/infer_mask2former_instance_order_poc.py",
         "tools/infer_grid_route_ranker_batch.py",
+        "tools/infer_horizontal_sweep_v6.py",
         "tools/infer_grid_route_ranker.py",
         "tools/infer_segmentation_order_poc.py",
         "src/manga_reading_engine",
@@ -2441,6 +2464,11 @@ fn reading_route_cache_key(
         "models/trained/row34_boundary_heatmap_v3/best.pt",
         "models/trained/row34_boundary_heatmap_rescue_v3.json",
         "models/trained/row34_safe_recovery_v4.joblib",
+        "models/trained/horizontal_sweep_v1/best.pt",
+        "models/trained/horizontal_sweep_count_v3_continual/best.pt",
+        "models/trained/grid_row_integrated_v3/best.pt",
+        "models/trained/horizontal_sweep_row_fusion_v1.joblib",
+        "models/trained/horizontal_sweep_production_panel_fusion_v2.joblib",
     ] {
         update_path_metadata_digest(&mut digest, &engine_root.join(relative))?;
     }
@@ -3595,7 +3623,10 @@ mod tests {
         index["extensions"] = json!({"comic_reading_route": "1.0"});
         index["reading_route"] = json!({
             "schema_version": "1.0",
-            "reading_direction": "rtl"
+            "reading_direction": "rtl",
+            "model_versions": {
+                "horizontal_sweep": "horizontal_sweep_production_panel_fusion_v2"
+            }
         });
         index["pages"][0]["image"]["sha256"] = json!(sha);
         index["pages"][0]["guide"] = json!({

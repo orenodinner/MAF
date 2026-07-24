@@ -45,7 +45,10 @@ def main() -> int:
     grid_routes_dir = run_grid_inference(
         engine_root, input_dir, units_dir, work_dir, max(1, args.batch_size)
     )
-    bundle = export_bundle(engine_root, units_dir, grid_routes_dir)
+    sweep_routes_dir = run_sweep_inference(
+        engine_root, input_dir, units_dir, work_dir, max(1, args.batch_size)
+    )
+    bundle = export_bundle(engine_root, units_dir, grid_routes_dir, sweep_routes_dir)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -63,6 +66,11 @@ def configure_engine_imports(engine_root: Path) -> None:
         engine_root / "models" / "trained" / "full_page_binary_v2" / "best.pt",
         engine_root / "models" / "trained" / "row34_boundary_heatmap_v3" / "best.pt",
         engine_root / "models" / "trained" / "row34_safe_recovery_v4.joblib",
+        engine_root / "tools" / "infer_horizontal_sweep_v6.py",
+        engine_root / "models" / "trained" / "horizontal_sweep_production_panel_fusion_v2.joblib",
+        engine_root / "models" / "trained" / "horizontal_sweep_row_fusion_v1.joblib",
+        engine_root / "models" / "trained" / "horizontal_sweep_count_v3_continual" / "best.pt",
+        engine_root / "models" / "trained" / "grid_row_integrated_v3" / "best.pt",
     ]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
@@ -80,31 +88,46 @@ def run_inference(
     batch_size: int,
 ) -> Path:
     output_dir = work_dir / "inference"
-    command = [
-        sys.executable,
-        "-u",
-        str(engine_root / "tools" / "infer_mask2former_instance_order_poc.py"),
-        "--input", str(input_dir),
-        "--model-dir", str(engine_root / "models" / "trained" / "mask2former_integrated_v1"),
-        "--order-model", str(engine_root / "models" / "trained" / "reading_order_integrated_v1.json"),
-        "--output-dir", str(output_dir),
-        "--device", "0",
-        "--threshold", "0.45",
-        "--mask-threshold", "0.50",
-        "--nms-iou", "0.55",
-        "--min-area-ratio", "0.006",
-        "--batch-size", str(batch_size),
-        "--amp", "none",
-        "--units-only",
-        "--speech-text", speech_text,
-        "--count-prior-model", str(engine_root / "models" / "trained" / "panel_count_integrated_v1" / "best.pt"),
-        "--count-prior-pool-threshold", "0.20",
-        "--count-prior-confidence", "0.80",
-        "--count-prior-max-delta", "1",
-        "--candidate-action-model", str(engine_root / "models" / "trained" / "candidate_action_integrated_v1.joblib"),
-        "--candidate-action-yolo", str(engine_root / "models" / "trained" / "combined_onepage_frame_v3" / "best.pt"),
-    ]
-    subprocess.run(command, cwd=engine_root, check=True)
+    attempts = descending_batches(min(batch_size, 4), (4, 2, 1))
+    for attempt_index, safe_batch in enumerate(attempts):
+        command = [
+            sys.executable,
+            "-u",
+            str(engine_root / "tools" / "infer_mask2former_instance_order_poc.py"),
+            "--input", str(input_dir),
+            "--model-dir", str(engine_root / "models" / "trained" / "mask2former_integrated_v1"),
+            "--order-model", str(engine_root / "models" / "trained" / "reading_order_integrated_v1.json"),
+            "--output-dir", str(output_dir),
+            "--device", "0",
+            "--threshold", "0.45",
+            "--mask-threshold", "0.50",
+            "--nms-iou", "0.55",
+            "--min-area-ratio", "0.006",
+            "--batch-size", str(safe_batch),
+            "--amp", "fp16",
+            "--units-only",
+            "--speech-text", speech_text,
+            "--count-prior-model", str(engine_root / "models" / "trained" / "panel_count_integrated_v1" / "best.pt"),
+            "--count-prior-pool-threshold", "0.20",
+            "--count-prior-confidence", "0.80",
+            "--count-prior-max-delta", "1",
+            "--candidate-action-model", str(engine_root / "models" / "trained" / "candidate_action_integrated_v1.joblib"),
+            "--candidate-action-yolo", str(engine_root / "models" / "trained" / "combined_onepage_frame_v3" / "best.pt"),
+        ]
+        try:
+            print(
+                f"Panel inference batch: requested={batch_size} safe={safe_batch}",
+                flush=True,
+            )
+            subprocess.run(command, cwd=engine_root, check=True)
+            break
+        except subprocess.CalledProcessError:
+            if attempt_index + 1 == len(attempts):
+                raise
+            print(
+                f"Panel inference failed at batch={safe_batch}; retrying with batch={attempts[attempt_index + 1]}",
+                file=sys.stderr, flush=True,
+            )
     return output_dir / "units"
 
 
@@ -112,17 +135,61 @@ def run_grid_inference(
     engine_root: Path, input_dir: Path, units_dir: Path, work_dir: Path, batch_size: int
 ) -> Path:
     output_dir = work_dir / "grid_routes"
-    command = [
-        sys.executable, "-u",
-        str(engine_root / "tools" / "infer_grid_route_ranker_batch.py"),
-        "--input-dir", str(input_dir), "--units-dir", str(units_dir),
-        "--output-dir", str(output_dir), "--batch-size", str(max(1, batch_size)),
-    ]
-    subprocess.run(command, cwd=engine_root, check=True)
+    run_batch_with_retry(
+        engine_root, "Grid route", batch_size,
+        lambda safe_batch: [
+            sys.executable, "-u",
+            str(engine_root / "tools" / "infer_grid_route_ranker_batch.py"),
+            "--input-dir", str(input_dir), "--units-dir", str(units_dir),
+            "--output-dir", str(output_dir), "--batch-size", str(safe_batch),
+        ],
+    )
     return output_dir
 
 
-def export_bundle(engine_root: Path, units_dir: Path, grid_routes_dir: Path) -> dict[str, Any]:
+def run_sweep_inference(
+    engine_root: Path, input_dir: Path, units_dir: Path, work_dir: Path, batch_size: int
+) -> Path:
+    output_dir = work_dir / "horizontal_sweeps"
+    run_batch_with_retry(
+        engine_root, "Horizontal sweep", batch_size,
+        lambda safe_batch: [
+            sys.executable, "-u",
+            str(engine_root / "tools" / "infer_horizontal_sweep_v6.py"),
+            "--input-dir", str(input_dir), "--units-dir", str(units_dir),
+            "--output-dir", str(output_dir), "--batch-size", str(safe_batch),
+        ],
+    )
+    return output_dir
+
+
+def descending_batches(requested: int, limits: tuple[int, ...]) -> list[int]:
+    values = [max(1, requested)]
+    values.extend(value for value in limits if value < values[0])
+    return list(dict.fromkeys(values))
+
+
+def run_batch_with_retry(
+    engine_root: Path, label: str, requested: int, command_factory: Any
+) -> None:
+    attempts = descending_batches(max(1, requested), (8, 4, 2, 1))
+    for index, safe_batch in enumerate(attempts):
+        try:
+            print(f"{label} batch: requested={requested} safe={safe_batch}", flush=True)
+            subprocess.run(command_factory(safe_batch), cwd=engine_root, check=True)
+            return
+        except subprocess.CalledProcessError:
+            if index + 1 == len(attempts):
+                raise
+            print(
+                f"{label} failed at batch={safe_batch}; retrying with batch={attempts[index + 1]}",
+                file=sys.stderr, flush=True,
+            )
+
+
+def export_bundle(
+    engine_root: Path, units_dir: Path, grid_routes_dir: Path, sweep_routes_dir: Path
+) -> dict[str, Any]:
 
     units_paths = sorted(units_dir.glob("*.units.json"), key=lambda path: path.name.lower())
     if not units_paths:
@@ -137,7 +204,13 @@ def export_bundle(engine_root: Path, units_dir: Path, grid_routes_dir: Path) -> 
         if not grid_path.is_file():
             raise RuntimeError(f"Grid route was not generated: {grid_path}")
         grid_route = json.loads(grid_path.read_text(encoding="utf-8"))
-        pages.append({"page_index": page_index, "guide": grid_route_to_guide(units_page, grid_route)})
+        sweep_path = sweep_routes_dir / f"{stem}.sweep.json"
+        if not sweep_path.is_file():
+            raise RuntimeError(f"Horizontal sweep was not generated: {sweep_path}")
+        sweep_route = json.loads(sweep_path.read_text(encoding="utf-8"))
+        guide = grid_route_to_guide(units_page, grid_route)
+        guide["horizontal_sweep"] = sweep_route_to_json(sweep_route)
+        pages.append({"page_index": page_index, "guide": guide})
 
     return {
         "reading_route": {
@@ -161,9 +234,43 @@ def export_bundle(engine_root: Path, units_dir: Path, grid_routes_dir: Path) -> 
                 "row_boundary": "row34_boundary_heatmap_v3",
                 "safe_row4_recovery": "row34_safe_recovery_v4",
                 "grid_route": "grid_route_ranker_schema_1.6",
+                "horizontal_sweep": "horizontal_sweep_production_panel_fusion_v2",
+                "horizontal_sweep_base": "horizontal_sweep_row_fusion_v1",
+            },
+            "horizontal_sweep_policy": {
+                "schema_version": "1.0",
+                "start_anchor": "top_right",
+                "end_anchor": "bottom_left",
+                "normal_pass_count": "2 * round_trips + 2",
+                "single_image_pass_count": 1,
             },
         },
         "pages": pages,
+    }
+
+
+def sweep_route_to_json(route: dict[str, Any]) -> dict[str, Any]:
+    single_image = bool(route.get("single_image", False))
+    round_trips = int(route.get("round_trips", 0))
+    if not 0 <= round_trips <= 3:
+        raise ValueError(f"Invalid horizontal sweep round trips: {round_trips}")
+    expected_passes = 1 if single_image else 2 * round_trips + 2
+    pass_count = int(route.get("pass_count", expected_passes))
+    if pass_count != expected_passes:
+        raise ValueError(
+            f"Horizontal sweep pass count mismatch: {pass_count} != {expected_passes}"
+        )
+    return {
+        "schema_version": "1.0",
+        "model_profile": "horizontal_sweep_production_panel_fusion_v2",
+        "single_image": single_image,
+        "round_trips": round_trips,
+        "pass_count": pass_count,
+        "start_anchor": "top_right",
+        "end_anchor": "bottom_left",
+        "confidence": round(float(route.get("confidence", 0.0)), 6),
+        "panel_fusion_applied": bool(route.get("panel_fusion_applied", False)),
+        "production_panel_count": int(route.get("production_panel_count", 0)),
     }
 
 

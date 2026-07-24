@@ -41,7 +41,7 @@ GUIを起動:
 GUIでは対象フォルダを選ぶと、配下のサブフォルダまで再帰的にスキャンし、`.zip` / `.cbz` / `.rar` / `.cbr`、画像入りフォルダ、旧形式MAFをMAFへ変換します。旧形式MAFは `full` / `preview` / `thumbnail` を含むものだけを対象にし、既定では `book.updated.maf` のような別ファイルへ最新形式で保存します。経路推論を有効にした場合は、最新形式で経路情報がないMAFも対象になり、画像を再圧縮せず `book.routed.maf` へ経路情報を追加します。成功した変換元だけを削除するチェック、一時中断/再開ボタン、コーデック選択、メタデータ入力もあります。
 エンコード速度は `10` が最速、`1` が高圧縮です。既定は全体変換向けに `10` です。
 
-`漫画ページ経路を推論してMAFへ格納する` を有効にすると、コマ検出に加えてProduction v2の独立全体表示判定、グリッド行数判定、境界ヒートマップ、安全4行回収、グリッド経路ランカーを実行します。台詞検出は正式設定の`Production v1（auto）`が既定です。推論中も進捗を表示し、GUI操作は応答します。経路推論は既定で無効です。
+`漫画ページ経路を推論してMAFへ格納する` を有効にすると、コマ検出に加えてProduction v2の独立全体表示判定、グリッド行数判定、境界ヒートマップ、安全4行回収、グリッド経路ランカーを実行します。さらにProduction Panel Fusion v2で各ページの横往復回数を推論し、`guide.horizontal_sweep`へ格納します。台詞検出は正式設定の`Production v1（auto）`が既定です。推論中も進捗を表示し、GUI操作は応答します。経路推論は既定で無効です。
 
 ```powershell
 .\target\release\mafpack.exe .\book.zip .\book.maf --preset manga_standard_resized --max-width 1440 --max-height 4096 --no-tiling
